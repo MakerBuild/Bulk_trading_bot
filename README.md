@@ -337,6 +337,11 @@ every trade, fee, funding payment and transfer since then and subtracts them.
 The button opens the last finished week, with buttons for the last eight weeks
 by their dates (`◀️ Earlier` goes further back, `/week 5` opens week 5).
 Another week can be asked for while one is still being put together.
+**📊 Avg cost, all weeks** (or `/week all`; in the terminal menu, `a`) adds up
+every week since week 1 from one read of the history: total spent, volume and
+its cost in bps and per $1M, AURA and the cost per AURA, the average of the weeks
+that traded or earned, and a line per such week. It reads everything since
+September, so it takes a few minutes.
 **🔔 Every Saturday** sends the report on its own, about 30 minutes after the
 payout.
 

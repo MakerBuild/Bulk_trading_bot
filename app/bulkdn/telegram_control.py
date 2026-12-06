@@ -116,6 +116,8 @@ WEEKLY_POINTS_WAIT = dt.timedelta(hours=6)
 # reports may be put together at once -- each reads every account's history.
 WEEKS_OFFERED = 8
 MAX_REPORTS_AT_ONCE = 3
+# The key the all-weeks summary is filed under among the reports in progress.
+ALL_WEEKS = 0
 # How long a typed answer to "send the new value" is waited for.
 INPUT_TTL_S = 300.0
 
@@ -346,6 +348,7 @@ class Controller:
         write_setting: Callable[[str, str, str], None] | None = None,
         files=None,
         report_fn: Callable | None = None,
+        reports_fn: Callable | None = None,
         weekly_path: str | None = None,
         utcnow: Callable[[], dt.datetime] | None = None,
     ):
@@ -372,6 +375,8 @@ class Controller:
         # runs in a thread. `weekly_path` keeps the Saturday switch and the
         # last week sent across restarts.
         self.report_fn = report_fn
+        # Every week at once, from one history read: the average cost.
+        self.reports_fn = reports_fn
         self.weekly_path = weekly_path
         self.utcnow = utcnow or (lambda: dt.datetime.now(dt.timezone.utc))
         # Weekly reports being put together, by week: several weeks may be
@@ -455,10 +460,12 @@ class Controller:
             self._refresh_config()
             return self._settings_home()
         if command == "/week":
+            if args and args[0].lower() == "all":
+                return self._ask_all_weeks()
             try:
                 week = int(args[0]) if args else None
             except ValueError:
-                return Reply("Usage: /week or /week 9")
+                return Reply("Usage: /week, /week 9 or /week all")
             return self._ask_week(week)
 
         if command in ("/help", "/start"):
@@ -527,6 +534,8 @@ class Controller:
             return await self._toggle_account(code)
         if action == "wk":
             return self._ask_week(int(code) if code.isdigit() else None)
+        if action == "wkall":
+            return self._ask_all_weeks()
         if action == "wkauto":
             return self._switch_weekly(code == "on")
         if action in ("cfg", "mkt", "edit", "mon", "madd", "tick", "tickt", "ticka", "tickx"):
@@ -1278,6 +1287,7 @@ class Controller:
             steps.append((f"Newest: week {latest} ▶️", f"wk:{latest}"))
         if steps:
             rows.append(steps)
+        rows.append([("📊 Avg cost, all weeks", "wkall:")])
         auto = (("🔔 Every Saturday: on -- turn off", "wkauto:off") if self.weekly["enabled"]
                 else ("🔕 Every Saturday: off -- turn on", "wkauto:on"))
         rows.append([auto])
@@ -1314,6 +1324,42 @@ class Controller:
             "below can be asked for meanwhile.",
             self._week_buttons(week),
         )
+
+    def _ask_all_weeks(self) -> Reply:
+        """Every finished week added up: the average cost across all of them."""
+        if self.reports_fn is None or self.trees_fn is None:
+            return Reply("The all-weeks summary is not available here.")
+        latest = weekly.last_finished_week(self.utcnow())
+        self._reports = {w: task for w, task in self._reports.items() if not task.done()}
+        if ALL_WEEKS in self._reports:
+            return Reply("The all-weeks summary is already being put together -- it will "
+                         "arrive shortly.", self._week_buttons(latest))
+        if len(self._reports) >= MAX_REPORTS_AT_ONCE:
+            return Reply(f"{len(self._reports)} reports are being put together -- ask again "
+                         "once one of them has arrived.", self._week_buttons(latest))
+        start, _ = weekly.week_window(1)
+        self._reports[ALL_WEEKS] = asyncio.get_running_loop().create_task(self._send_all_weeks(latest))
+        return Reply(
+            f"⏳ Weeks 1-{latest}, from {start:%b %d}: reading every account's whole history "
+            "-- this takes a few minutes.",
+            self._week_buttons(latest),
+        )
+
+    async def _send_all_weeks(self, latest: int) -> None:
+        try:
+            trees, problem = await self._read_trees()
+            if problem is not None:
+                raise RuntimeError(f"could not list the accounts: {problem}")
+            accounts = [list(tree.accounts) for tree in trees]
+            reports = await asyncio.to_thread(
+                self.reports_fn, copy.deepcopy(self.config), accounts, list(range(1, latest + 1))
+            )
+        except Exception as exc:  # noqa: BLE001 - reported
+            log.warning("all-weeks summary failed: %s", describe(exc))
+            await self.send(f"⚠️ The all-weeks summary failed: {html.escape(describe(exc))}")
+            return
+        lines = weekly.render_summary(weekly.Summary(reports))
+        await self.send("📊 <b>Average cost, all weeks</b>", plain="\n".join(lines), pre=True)
 
     def _switch_weekly(self, on: bool) -> Reply:
         now = self.utcnow()
@@ -1738,6 +1784,7 @@ async def serve(
         write_setting=write_setting,
         files=menu,
         report_fn=lambda cfg, trees, week: weekly.build_report(cfg.http_url, trees, week),
+        reports_fn=lambda cfg, trees, weeks: weekly.build_reports(cfg.http_url, trees, weeks),
         weekly_path=_weekly_path(config),
     )
     poller = TelegramPoller(telegram.bot_token)

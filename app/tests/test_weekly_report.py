@@ -312,3 +312,88 @@ async def test_switched_off_nothing_is_sent(tmp_path):
     assert "No more" in (await h.c.press("wkauto:off")).text
     await h.c._weekly_tick()
     assert h.built == []
+
+
+# -- the average cost across every week -------------------------------------------
+
+
+def all_weeks(weeks=(7, 8, 9, 10)):
+    return weekly.build_reports("https://api", [[M1, S1], [M2]], list(weeks),
+                                post=post, get_json=get_json)
+
+
+def test_each_week_from_one_read_matches_its_own_report():
+    reports = {r.week: r for r in all_weeks()}
+    alone = report()
+    together = reports[9]
+    assert together.spent == pytest.approx(alone.spent)
+    assert together.volume == pytest.approx(alone.volume)
+    assert (together.fees, together.price, together.funding) == pytest.approx(
+        (alone.fees, alone.price, alone.funding))
+    assert together.points == alone.points
+    assert reports[10].volume == pytest.approx(200.0), "M2's trades after week 9 land in week 10"
+
+
+def test_history_is_read_once_for_every_week():
+    reads = []
+
+    def counting(body):
+        reads.append(body["type"])
+        return post(body)
+
+    weekly.build_reports("https://api", [[M1, S1], [M2]], [7, 8, 9, 10],
+                         post=counting, get_json=get_json)
+    assert reads.count("fills") == 3, "once per account, not once per week"
+
+
+def test_the_summary_adds_every_week_up():
+    reports = all_weeks()
+    summary = weekly.Summary(reports)
+    assert summary.spent == pytest.approx(sum(r.spent for r in reports))
+    assert summary.points == pytest.approx(sum(r.total_points for r in reports))
+    assert [r.week for r in summary.active] == [8, 9, 10], "week 7 traded nothing, paid nothing"
+    lines = "\n".join(weekly.render_summary(summary))
+    assert "Weeks 7-10: Oct 17 -> Nov 14 UTC, 3 with trading or AURA" in lines
+    assert "per AURA" in lines and "per $1M" in lines
+    assert "Per week" in lines and "average of 3 active" in lines
+    assert "\n   9 " in lines, "a line for week 9"
+
+
+def test_a_quiet_week_is_left_out_of_the_average():
+    quiet = weekly.WeekReport(week=1, start=START, end=END)
+    summary = weekly.Summary([quiet, *all_weeks((9,))])
+    assert [r.week for r in summary.active] == [9]
+    assert "1 with trading or AURA" in "\n".join(weekly.render_summary(summary))
+
+
+class AllWeeks(Weekly):
+    def __init__(self, tmp_path, **kwargs):
+        super().__init__(tmp_path, **kwargs)
+        self.asked = []
+
+        def build_all(config, trees, weeks):
+            self.asked.append((trees, list(weeks)))
+            return all_weeks((8, 9))
+
+        self.c.reports_fn = build_all
+
+
+async def test_the_button_sends_the_average_across_every_week(tmp_path):
+    h = AllWeeks(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+    reply = await h.say("📅 Weekly report")
+    await h.finished()
+    started = await h.c.press(button(reply, "📊 Avg cost, all weeks"))
+    assert "Weeks 1-13" in started.text
+    await h.finished()
+    assert h.asked == [([[M1, S1], [M2]], list(range(1, 14)))]
+    sent = h.sent[-1]
+    assert sent.startswith("📊 <b>Average cost, all weeks</b>") and "per AURA" in sent
+
+
+async def test_week_all_asks_for_it_too_and_twice_is_once(tmp_path):
+    h = AllWeeks(tmp_path)
+    first = await h.say("/week all")
+    assert "⏳" in first.text
+    assert "already being put together" in (await h.say("/week all")).text
+    await h.finished()
+    assert len(h.asked) == 1

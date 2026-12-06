@@ -2458,8 +2458,20 @@ def _weekly_report(config: Config) -> None:
         week_start, week_end = weekly.week_window(number)
         print(f"    {number:>3}  {week_start:%b %d} -> {week_end:%b %d}")
     print("  (the automatic Saturday report is a switch in Telegram -> Weekly report)")
-    answer = _ask(f"  week number (Enter = {latest}, 0 = back): ").strip()
+    answer = _ask(f"  week number (Enter = {latest}, a = average over all weeks, 0 = back): ").strip()
     if answer == "0":
+        return
+    if answer.lower() == "a":
+        print(f"  reading every account's history since {weekly.week_window(1)[0]:%b %d} "
+              "-- this takes a few minutes...")
+        trees = _trees(config)
+        reports = weekly.build_reports(
+            config.http_url, [list(t.accounts) for t in trees], list(range(1, latest + 1))
+        )
+        print("\n  Average cost, all weeks")
+        for line in weekly.render_summary(weekly.Summary(reports)):
+            print(f"  {line}")
+        _pause()
         return
     if answer and (not answer.isdigit() or not 1 <= int(answer) <= latest):
         print(f"  week {answer} has not ended yet -- the last finished one is {latest}")

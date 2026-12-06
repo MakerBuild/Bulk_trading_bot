@@ -51,6 +51,8 @@ WEEK = dt.timedelta(days=7)
 CHALLENGER_OFFSET = 6
 # Pages of one history read before it is called incomplete.
 MAX_PAGES = 40
+# For the summary across every week, which reads from week 1 on.
+ALL_WEEKS_PAGES = 400
 PAGE_ROWS = 1000
 
 Post = Callable[[dict], Any]
@@ -121,11 +123,13 @@ def _when(row: dict) -> float | None:
         return None
 
 
-def rows_since(post: Post, kind: str, user: str, since: float) -> tuple[list[dict], bool]:
+def rows_since(
+    post: Post, kind: str, user: str, since: float, max_pages: int = MAX_PAGES
+) -> tuple[list[dict], bool]:
     """Every `kind` history row of `user` from `since` on. (rows, complete)."""
     rows: list[dict] = []
     cursor = None
-    for _ in range(MAX_PAGES):
+    for _ in range(max_pages):
         body: dict = {"type": kind, "user": user, "limit": PAGE_ROWS}
         if cursor:
             body["cursor"] = cursor
@@ -179,56 +183,97 @@ def _price(get_json: GetJson, base_url: str, symbol: str) -> float:
         return 0.0
 
 
-def build_report(
+@dataclass
+class History:
+    """Every account's history from one moment on, read once.
+
+    One read serves any number of weeks: a week's figures are worked out of
+    it, so the summary across every week reads each account's history once
+    rather than once per week.
+    """
+
+    since: float
+    trees: list[list[str]]
+    # (user, its tree's accounts, the account now, fills, funding, activity)
+    per_account: list[tuple] = field(default_factory=list)
+    prices: dict[str, float] = field(default_factory=dict)
+    # master pubkey -> the indexer's categories for it, or None if unread.
+    categories: dict[str, dict | None] = field(default_factory=dict)
+    caveats: list[str] = field(default_factory=list)
+
+    @property
+    def everyone(self) -> set[str]:
+        return {pubkey for tree in self.trees for pubkey in tree}
+
+
+def read_history(
     base_url: str,
     trees: Sequence[Sequence[str]],
-    week: int,
+    since: float,
     *,
     post: Post | None = None,
     get_json: GetJson = _default_get,
     indexer_url: str = INDEXER_URL,
-) -> WeekReport:
-    """Read one week's spend and points. `trees`: each master's accounts, master first."""
+    max_pages: int = MAX_PAGES,
+) -> History:
+    """Every account's trades, funding and transfers from `since`, prices, AURA."""
     post = post or _default_post(base_url)
-    start, end = week_window(week)
-    t0, t1 = start.timestamp(), end.timestamp()
-    report = WeekReport(week=week, start=start, end=end)
-    everyone = {pubkey for tree in trees for pubkey in tree}
-    report.accounts = len(everyone)
-
-    per_account = []
+    history = History(since=since, trees=[list(tree) for tree in trees])
     symbols: set[str] = set()
-    seen: set = set()
     for tree in trees:
         kin = set(tree)
         for user in tree:
             account = wire.unwrap_full_account(post({"type": "fullAccount", "user": user}))
-            fills, full_fills = rows_since(post, "fills", user, t0)
-            funding, full_funding = rows_since(post, "fundingHistory", user, t0)
-            activity, full_activity = rows_since(post, "activityHistory", user, t0)
+            fills, full_fills = rows_since(post, "fills", user, since, max_pages)
+            funding, full_funding = rows_since(post, "fundingHistory", user, since, max_pages)
+            activity, full_activity = rows_since(post, "activityHistory", user, since, max_pages)
             if not (full_fills and full_funding and full_activity):
-                report.caveats.append(
+                history.caveats.append(
                     f"{user[:6]}: history longer than this report reads -- figures are a lower bound"
                 )
             for row in fills:
                 symbol = row.get("symbol") or row.get("sym")
                 if symbol:
                     symbols.add(symbol)
-            per_account.append((user, kin, account, fills, funding, activity))
+            history.per_account.append((user, kin, account, fills, funding, activity))
 
-            inside = _between(fills, t0, t1)
-            week_fills = Realised.from_fills(inside, kin, seen, user=user)
-            report.fees += -week_fills.fees_usd
-            report.volume += week_fills.volume_usd
-            report.funding += -sum(float(r.get("payment") or 0.0) for r in _between(funding, t0, t1))
-            for row in _between(activity, t0, t1):
-                other = row.get("from") if row.get("to") == user else row.get("to")
-                if other not in everyone:
-                    report.external_net += _transfers([row], user)
+    history.prices = {symbol: _price(get_json, base_url, symbol) for symbol in sorted(symbols)}
+    for tree in trees:
+        master = tree[0]
+        try:
+            body = get_json(f"{indexer_url}/{master}")
+        except Exception as exc:  # noqa: BLE001 - spend is still worth reporting
+            history.caveats.append(f"{master[:6]}: AURA not read ({describe(exc)})")
+            history.categories[master] = None
+            continue
+        history.categories[master] = body.get("categories") or {}
+    return history
 
-    prices = {symbol: _price(get_json, base_url, symbol) for symbol in sorted(symbols)}
+
+def week_from(history: History, week: int) -> WeekReport:
+    """One week's spend and points, worked out of `history`."""
+    start, end = week_window(week)
+    t0, t1 = start.timestamp(), end.timestamp()
+    report = WeekReport(week=week, start=start, end=end)
+    everyone = history.everyone
+    report.accounts = len(everyone)
+    report.caveats = list(history.caveats)
+    prices = history.prices
+
+    seen: set = set()
+    for user, kin, _account, fills, funding, activity in history.per_account:
+        inside = _between(fills, t0, t1)
+        week_fills = Realised.from_fills(inside, kin, seen, user=user)
+        report.fees += -week_fills.fees_usd
+        report.volume += week_fills.volume_usd
+        report.funding += -sum(float(r.get("payment") or 0.0) for r in _between(funding, t0, t1))
+        for row in _between(activity, t0, t1):
+            other = row.get("from") if row.get("to") == user else row.get("to")
+            if other not in everyone:
+                report.external_net += _transfers([row], user)
+
     open_at: dict[str, float] = {}
-    for user, kin, account, fills, funding, activity in per_account:
+    for user, kin, account, fills, funding, activity in history.per_account:
         now = _equity(account)
         for label, moment in (("start", t0), ("end", t1)):
             later = Realised.from_fills(_after(fills, moment), kin, user=user)
@@ -250,7 +295,7 @@ def build_report(
     # Inside the week, the price result alone: cash in minus cash out on the
     # trades, plus what they left open, valued now. A cost is positive here.
     week_price = Realised()
-    for user, kin, _account, fills, _funding, _activity in per_account:
+    for user, kin, _account, fills, _funding, _activity in history.per_account:
         week_price = week_price + Realised.from_fills(_between(fills, t0, t1), kin, user=user)
     report.price = -week_price.price_result_usd(prices)
 
@@ -260,15 +305,112 @@ def build_report(
             f"positions were open at the week's {moment} (net ${net:,.2f}); valued at today's price"
         )
 
-    for tree in trees:
-        master = tree[0]
-        try:
-            body = get_json(f"{indexer_url}/{master}")
-        except Exception as exc:  # noqa: BLE001 - spend is still worth reporting
-            report.caveats.append(f"{master[:6]}: AURA not read ({describe(exc)})")
-            continue
-        report.points[master] = week_points(body.get("categories") or {}, week)
+    for master, categories in history.categories.items():
+        if categories is not None:
+            report.points[master] = week_points(categories, week)
     return report
+
+
+def build_report(
+    base_url: str,
+    trees: Sequence[Sequence[str]],
+    week: int,
+    *,
+    post: Post | None = None,
+    get_json: GetJson = _default_get,
+    indexer_url: str = INDEXER_URL,
+) -> WeekReport:
+    """Read one week's spend and points. `trees`: each master's accounts, master first."""
+    start, _end = week_window(week)
+    history = read_history(
+        base_url, trees, start.timestamp(),
+        post=post, get_json=get_json, indexer_url=indexer_url,
+    )
+    return week_from(history, week)
+
+
+def build_reports(
+    base_url: str,
+    trees: Sequence[Sequence[str]],
+    weeks: Sequence[int],
+    *,
+    post: Post | None = None,
+    get_json: GetJson = _default_get,
+    indexer_url: str = INDEXER_URL,
+) -> list[WeekReport]:
+    """Every week of `weeks`, from one read of the history since the first."""
+    start, _end = week_window(min(weeks))
+    history = read_history(
+        base_url, trees, start.timestamp(),
+        post=post, get_json=get_json, indexer_url=indexer_url, max_pages=ALL_WEEKS_PAGES,
+    )
+    return [week_from(history, week) for week in sorted(weeks)]
+
+
+@dataclass
+class Summary:
+    """Every week's figures added up, for the average cost across them."""
+
+    reports: list[WeekReport]
+
+    @property
+    def active(self) -> list[WeekReport]:
+        """The weeks something happened in: volume traded or AURA paid."""
+        return [r for r in self.reports if r.volume > 0 or r.total_points > 0]
+
+    def total(self, name: str) -> float:
+        return sum(getattr(report, name) for report in self.reports)
+
+    @property
+    def spent(self) -> float:
+        return sum(report.spent for report in self.reports)
+
+    @property
+    def points(self) -> float:
+        return sum(report.total_points for report in self.reports)
+
+
+def render_summary(summary: Summary) -> list[str]:
+    """The average cost across every week, then one line per active week."""
+    reports = summary.reports
+    if not reports:
+        return ["No finished week yet."]
+    first, last = reports[0], reports[-1]
+    active = summary.active
+    spent, volume, points = summary.spent, summary.total("volume"), summary.points
+    lines = [
+        f"Weeks {first.week}-{last.week}: {first.start:%b %d} -> {last.end:%b %d} UTC, "
+        f"{len(active)} with trading or AURA",
+        f"Spent     ${spent:,.2f}",
+        f"  fees ${_money(summary.total('fees'))} + spread/slippage "
+        f"${_money(summary.total('price'))} + funding ${_money(summary.total('funding'))}",
+    ]
+    if volume:
+        bps = spent / volume * 1e4
+        lines.append(f"Volume    ${volume:,.0f}  ({bps:.2f} bps, ${spent / volume * 1e6:,.0f} per $1M)")
+    else:
+        lines.append("Volume    $0")
+    lines.append(f"AURA      {points:,.0f}")
+    if points > 0 and spent > 0:
+        lines.append(f"Cost      ${spent / points:,.4f} per AURA, {points / spent:,.1f} AURA per $1")
+    if active:
+        lines.append(
+            f"Per week  ${spent / len(active):,.2f} spent, ${volume / len(active):,.0f} volume, "
+            f"{points / len(active):,.0f} AURA  (average of {len(active)} active)"
+        )
+        lines.append("")
+        lines.append("Week   spent      volume       bps   AURA     $/AURA")
+        for report in reversed(active):
+            bps = f"{report.spent / report.volume * 1e4:5.2f}" if report.volume else "    -"
+            per = (f"{report.spent / report.total_points:8.4f}"
+                   if report.total_points > 0 and report.spent > 0 else "       -")
+            lines.append(
+                f"{report.week:>4}  {report.spent:>8,.2f}  {report.volume:>11,.0f}  {bps}  "
+                f"{report.total_points:>6,.0f}  {per}"
+            )
+    caveats = list(dict.fromkeys(c for r in reports for c in r.caveats if "positions were open" not in c))
+    lines += [f"! {caveat}" for caveat in caveats]
+    return lines
 
 
 def week_points(categories: dict, week: int) -> dict[str, float]:
