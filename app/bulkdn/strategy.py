@@ -3139,9 +3139,29 @@ class Strategy:
                 measured, specs.get(symbol), taking.depth_fraction
             ):
                 seen.append(measured)
-        best = autospread.pick(seen, taking.max_spread_bps)
+        sizes = self._cycle_usd(seen)
+        best = autospread.pick(seen, taking.max_spread_bps, sizes, taking.depth_fraction)
+        self._auto_slices = (
+            autospread.slices_needed(best, sizes.get(best.symbol, 0.0), taking.depth_fraction)
+            if best is not None else None
+        )
         self._note_auto_pick(best, seen)
         return best.symbol if best is not None else None
+
+    def _cycle_usd(self, seen) -> dict[str, float]:
+        """Each measured market's cycle size, in dollars at its price now.
+
+        The size the run planned for the market at startup -- its own under
+        `markets:`, or the auto-spread size, cut to what the margin carries.
+        A market with no planned size is left out, and weighed by spread alone.
+        """
+        legs = {leg.symbol: leg for leg in self.config.active_legs}
+        sizes = {}
+        for book in seen:
+            leg = legs.get(book.symbol)
+            if leg is not None and leg.size > 0 and book.price > 0:
+                sizes[book.symbol] = leg.size * book.price
+        return sizes
 
     def _note_auto_pick(self, best, seen) -> None:
         """Log auto-spread's choice when it changes, and keep it for the status."""
@@ -3150,7 +3170,10 @@ class Strategy:
         if best is not None:
             self._auto_waiting = None
             if last is None or last.symbol != best.symbol:
-                log.info("auto-spread: next groups on %s, the narrowest now", best.describe())
+                log.info(
+                    "auto-spread: next groups on %s -- the narrowest that takes the "
+                    "cycle's size in the fewest slices", best.describe(),
+                )
             return
         narrowest = min(seen, key=lambda s: s.spread_bps, default=None)
         why = (
@@ -3171,6 +3194,10 @@ class Strategy:
         kind = autospread.KIND_LABELS.get(self.config.auto_spread.markets, "")
         best = getattr(self, "_auto_pick", None)
         if best is not None:
+            slices = getattr(self, "_auto_slices", None)
+            if slices:
+                many = "many" if slices == float("inf") else f"~{max(1, round(slices))}"
+                return f"auto-spread {kind}: {best.describe()}, {many} slice(s) a side"
             return f"auto-spread {kind}: {best.describe()}"
         waiting = getattr(self, "_auto_waiting", None)
         if waiting:

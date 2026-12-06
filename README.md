@@ -167,6 +167,11 @@ auto_spread.markets: tradfi   stocks and indices only (NVDA, TSLA, MU, ...)
 
 - a market wider than `taking.max_spread_bps` is never picked; while all of
   them are, no new group opens, and the status says which is narrowest;
+- the book has to take the cycle's size quickly: of the markets within the
+  limit, only those whose depth inside `taking.max_slippage_bps` takes the
+  whole size in 4 slices or fewer are weighed, and the narrowest of them wins.
+  If no book is that deep, the one needing the fewest slices does. The status
+  shows how many slices a side the chosen market needs;
 - a market too thin for one minimum order inside `taking.max_slippage_bps` is
   passed over, and so is one paused for a big move or suspended by the exchange;
 - a market listed under `markets:` trades with its own size and leverage there,

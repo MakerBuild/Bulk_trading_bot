@@ -23,7 +23,8 @@ after this build.
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from .config import AUTO_SPREAD_LABELS as KIND_LABELS  # noqa: F401 - re-exported
@@ -182,8 +183,38 @@ def measure(feed, symbol: str, band_bps: float, levels: int) -> Seen | None:
     return Seen(symbol=symbol, spread_bps=(ask - bid) / mid * 10_000, depth_usd=depth, price=mid)
 
 
-def pick(seen: Iterable[Seen], max_spread_bps: float) -> Seen | None:
-    """The narrowest spread within the limit; the deeper of two equal ones.
+# A book that takes a cycle's whole size in this many slices or fewer opens
+# and closes in seconds. One that needs more is passed over while any market
+# within the spread limit does not: on a $124 book a $3,400 cycle went out in
+# slices of $62, each waiting for its hedge, and the open took minutes.
+FAST_SLICES = 4
+
+
+def slices_needed(seen: Seen, size_usd: float, depth_fraction: float) -> float:
+    """How many slices the taker would cut `size_usd` into on this book.
+
+    Each slice is at most `depth_fraction` of the thinner side's depth inside
+    the band (see bulkdn/taking.py), so this is the size over that share.
+    """
+    if size_usd <= 0:
+        return 0.0
+    per_slice = seen.depth_usd * depth_fraction
+    return math.inf if per_slice <= 0 else size_usd / per_slice
+
+
+def pick(
+    seen: Iterable[Seen],
+    max_spread_bps: float,
+    sizes_usd: Mapping[str, float] | None = None,
+    depth_fraction: float = 0.5,
+) -> Seen | None:
+    """The market the next group trades, of those within the spread limit.
+
+    With `sizes_usd` -- each market's cycle size in dollars -- only the books
+    that take that size in `FAST_SLICES` slices or fewer are weighed, and of
+    those the narrowest spread wins, the deeper of two equal ones. When no
+    book is deep enough for that, the one that needs the fewest slices does:
+    the open is as short as the books allow. Without sizes, the narrowest.
 
     Spreads are compared to a hundredth of a bp: two markets one tick wide
     differ in the last digits by their prices alone, and that is no reason to
@@ -192,4 +223,17 @@ def pick(seen: Iterable[Seen], max_spread_bps: float) -> Seen | None:
     inside = [s for s in seen if s.spread_bps <= max_spread_bps + 1e-9 and s.depth_usd > 0]
     if not inside:
         return None
-    return min(inside, key=lambda s: (round(s.spread_bps, 2), -s.depth_usd, s.symbol))
+
+    def narrowest(markets: list[Seen]) -> Seen:
+        return min(markets, key=lambda s: (round(s.spread_bps, 2), -s.depth_usd, s.symbol))
+
+    if not sizes_usd:
+        return narrowest(inside)
+
+    def slices(s: Seen) -> float:
+        return slices_needed(s, sizes_usd.get(s.symbol, 0.0), depth_fraction)
+
+    fast = [s for s in inside if slices(s) <= FAST_SLICES]
+    if fast:
+        return narrowest(fast)
+    return min(inside, key=lambda s: (slices(s), round(s.spread_bps, 2), s.symbol))

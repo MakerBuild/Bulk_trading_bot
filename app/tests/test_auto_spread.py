@@ -188,13 +188,16 @@ class Dispatcher:
     _next_market = Strategy._next_market
     _note_auto_pick = Strategy._note_auto_pick
     _auto_status = Strategy._auto_status
+    _cycle_usd = Strategy._cycle_usd
 
-    def __init__(self, books, paused=()):
+    def __init__(self, books, paused=(), sizes=None):
         self.config = types.SimpleNamespace(
             mode="auto-spread",
             taking=types.SimpleNamespace(max_slippage_bps=2.0, max_spread_bps=3.0, levels=20,
                                          depth_fraction=0.5),
             auto_spread=AutoSpreadConfig(markets="tradfi"),
+            # Each market's planned size, in base units, as startup sizing leaves it.
+            active_legs=[LegConfig(symbol=s, size=n) for s, n in (sizes or {}).items()],
         )
         self.feed = Books(books)
         self.symbols = list(books)
@@ -401,3 +404,44 @@ def test_the_shipped_lists_name_only_whole_tickers():
         assert autospread.asset_class(ticker + "-USD") == "tradfi", ticker
     for ticker in block["crypto"]:
         assert autospread.asset_class(ticker + "-USD") == "crypto", ticker
+
+
+# -- the depth the cycle's size needs ------------------------------------------------
+
+
+def test_a_narrow_book_too_thin_for_the_size_loses_to_a_deep_one():
+    narrow_thin = autospread.Seen("META-USD", 0.02, 124.0, price=600.0)
+    wider_deep = autospread.Seen("NVDA-USD", 0.5, 20_000.0, price=180.0)
+    sizes = {"META-USD": 3400.0, "NVDA-USD": 3400.0}
+    assert autospread.pick([narrow_thin, wider_deep], 1.0).symbol == "META-USD", "spread alone"
+    assert autospread.pick([narrow_thin, wider_deep], 1.0, sizes, 0.5).symbol == "NVDA-USD"
+
+
+def test_among_deep_enough_books_the_narrowest_still_wins():
+    a = autospread.Seen("A-USD", 0.4, 10_000.0, price=100.0)
+    b = autospread.Seen("B-USD", 0.1, 5_000.0, price=100.0)
+    assert autospread.pick([a, b], 1.0, {"A-USD": 3400.0, "B-USD": 3400.0}, 0.5).symbol == "B-USD"
+
+
+def test_with_every_book_thin_the_fewest_slices_wins():
+    a = autospread.Seen("A-USD", 0.05, 200.0, price=100.0)
+    b = autospread.Seen("B-USD", 0.8, 900.0, price=100.0)
+    picked = autospread.pick([a, b], 1.0, {"A-USD": 3400.0, "B-USD": 3400.0}, 0.5)
+    assert picked.symbol == "B-USD"
+    assert autospread.slices_needed(picked, 3400.0, 0.5) == pytest.approx(3400 / 450)
+
+
+def test_a_wide_spread_is_never_traded_for_depth():
+    narrow = autospread.Seen("A-USD", 0.1, 100.0, price=100.0)
+    wide_deep = autospread.Seen("B-USD", 5.0, 1_000_000.0, price=100.0)
+    assert autospread.pick([narrow, wide_deep], 1.0, {"A-USD": 3400.0, "B-USD": 3400.0}, 0.5).symbol == "A-USD"
+
+
+def test_the_run_weighs_each_markets_own_planned_size():
+    # NVDA is the narrower, but $2 of depth a side cannot take 10 shares in a few slices.
+    run = Dispatcher(
+        {"NVDA-USD": (200.0, 200.01, 0.01), "TSLA-USD": (400.0, 400.04, 100)},
+        sizes={"NVDA-USD": 10.0, "TSLA-USD": 5.0},
+    )
+    assert run._next_market() == "TSLA-USD"
+    assert "slice(s) a side" in run._auto_status()
