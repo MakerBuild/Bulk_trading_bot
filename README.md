@@ -334,6 +334,9 @@ came in from other wallets, what was spent (fees, spread/slippage and funding),
 volume and its cost in bps, and the week's AURA for each master. The exchange keeps
 no balance history, so the balances are worked back from today's: the bot takes
 every trade, fee, funding payment and transfer since then and subtracts them.
+The button opens the last finished week, with buttons for the last eight weeks
+by their dates (`◀️ Earlier` goes further back, `/week 5` opens week 5).
+Another week can be asked for while one is still being put together.
 **🔔 Every Saturday** sends the report on its own, about 30 minutes after the
 payout.
 

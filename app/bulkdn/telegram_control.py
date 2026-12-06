@@ -112,6 +112,10 @@ _KEYBOARD_ROWS = [
 WEEKLY_CHECK_S = 300.0
 WEEKLY_DELAY = dt.timedelta(minutes=30)
 WEEKLY_POINTS_WAIT = dt.timedelta(hours=6)
+# How many weeks the 📅 Weekly report offers a button for, and how many
+# reports may be put together at once -- each reads every account's history.
+WEEKS_OFFERED = 8
+MAX_REPORTS_AT_ONCE = 3
 # How long a typed answer to "send the new value" is waited for.
 INPUT_TTL_S = 300.0
 
@@ -370,7 +374,9 @@ class Controller:
         self.report_fn = report_fn
         self.weekly_path = weekly_path
         self.utcnow = utcnow or (lambda: dt.datetime.now(dt.timezone.utc))
-        self._report: asyncio.Task | None = None
+        # Weekly reports being put together, by week: several weeks may be
+        # asked for in a row, each arriving when its history has been read.
+        self._reports: dict[int, asyncio.Task] = {}
         self.weekly = self._load_weekly()
         # Reads the settings file again; None keeps the config given at start.
         # See `config_reloader`.
@@ -1255,15 +1261,32 @@ class Controller:
         os.replace(temp, self.weekly_path)
 
     def _week_buttons(self, week: int) -> Buttons:
+        """A button for each of `WEEKS_OFFERED` weeks around `week`, by dates.
+
+        The newest finished weeks, unless `week` is further back than they
+        reach: then the weeks around it, with a way back to the newest.
+        """
         latest = weekly.last_finished_week(self.utcnow())
+        top = latest if week > latest - WEEKS_OFFERED else min(latest, week + WEEKS_OFFERED // 2)
+        offered = list(range(top, max(0, top - WEEKS_OFFERED), -1))
+        picks = [(self._week_label(n, current=n == week), f"wk:{n}") for n in offered]
+        rows: Buttons = [picks[i:i + 2] for i in range(0, len(picks), 2)]
         steps = []
-        if week > 1:
-            steps.append((f"◀️ Week {week - 1}", f"wk:{week - 1}"))
-        if week < latest:
-            steps.append((f"Week {week + 1} ▶️", f"wk:{week + 1}"))
+        if offered[-1] > 1:
+            steps.append((f"◀️ Earlier: week {offered[-1] - 1}", f"wk:{offered[-1] - 1}"))
+        if top < latest:
+            steps.append((f"Newest: week {latest} ▶️", f"wk:{latest}"))
+        if steps:
+            rows.append(steps)
         auto = (("🔔 Every Saturday: on -- turn off", "wkauto:off") if self.weekly["enabled"]
                 else ("🔕 Every Saturday: off -- turn on", "wkauto:on"))
-        return [row for row in (steps, [auto]) if row]
+        rows.append([auto])
+        return rows
+
+    @staticmethod
+    def _week_label(week: int, *, current: bool = False) -> str:
+        start, end = weekly.week_window(week)
+        return f"{'✅ ' if current else ''}Week {week} · {start:%d.%m}–{end:%d.%m}"
 
     def _ask_week(self, week: int | None) -> Reply:
         if self.report_fn is None or self.trees_fn is None:
@@ -1273,13 +1296,22 @@ class Controller:
         if not 1 <= week <= latest:
             return Reply(f"Week {week} has not ended yet -- the last finished one is {latest}.",
                          self._week_buttons(latest))
-        if self._report is not None and not self._report.done():
-            return Reply("A report is already being put together -- it will arrive shortly.")
+        self._reports = {w: task for w, task in self._reports.items() if not task.done()}
+        if week in self._reports:
+            return Reply(f"Week {week} is already being put together -- it will arrive shortly.",
+                         self._week_buttons(week))
+        if len(self._reports) >= MAX_REPORTS_AT_ONCE:
+            return Reply(
+                f"{len(self._reports)} reports are being put together -- ask for week {week} "
+                "again once one of them has arrived.",
+                self._week_buttons(week),
+            )
         start, end = weekly.week_window(week)
-        self._report = asyncio.get_running_loop().create_task(self._send_week(week))
+        self._reports[week] = asyncio.get_running_loop().create_task(self._send_week(week))
         return Reply(
             f"⏳ Week {week}: {start:%b %d %H:%M} → {end:%b %d %H:%M} UTC. Reading every "
-            "account's history -- the report follows in a minute or less.",
+            "account's history -- the report follows in a minute or less. Any other week "
+            "below can be asked for meanwhile.",
             self._week_buttons(week),
         )
 

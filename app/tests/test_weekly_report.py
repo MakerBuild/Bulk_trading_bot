@@ -17,6 +17,7 @@ from bulkdn import telegram_control as tc
 from bulkdn import weekly
 
 from test_telegram_control import Harness, button
+from test_telegram_settings import all_labels
 
 UTC = dt.timezone.utc
 START, END = weekly.week_window(9)
@@ -210,7 +211,7 @@ class Weekly(Harness):
         self.c.utcnow = lambda: self.now_utc
 
     async def finished(self):
-        while self.c._report is not None and not self.c._report.done():
+        while any(not task.done() for task in self.c._reports.values()):
             await asyncio.sleep(0)
 
 
@@ -233,10 +234,43 @@ async def test_an_earlier_week_and_one_not_over_yet(tmp_path):
     h = Weekly(tmp_path)
     reply = await h.say("📅 Weekly report")
     await h.finished()
-    await h.c.press(button(reply, "◀️ Week 8"))
+    await h.c.press(button(reply, "Week 8 · 24.10–31.10"))
     await h.finished()
     assert h.built[-1][1] == 8
     assert "not ended yet" in (await h.say("/week 10")).text
+
+
+async def test_the_recent_weeks_are_offered_by_their_dates(tmp_path):
+    h = Weekly(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+    reply = await h.say("📅 Weekly report")
+    labels = all_labels(reply)
+    assert "✅ Week 13 · 28.11–05.12" in labels, "the newest finished week, marked"
+    assert "Week 6 · 10.10–17.10" in labels, "eight weeks back"
+    assert "◀️ Earlier: week 5" in labels
+    await h.finished()
+
+
+async def test_another_week_can_be_asked_for_while_one_is_built(tmp_path):
+    h = Weekly(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+    await h.say("📅 Weekly report")
+    second = await h.c.press("wk:11")
+    assert "⏳ Week 11" in second.text, "refused while week 13 was still on its way"
+    again = await h.c.press("wk:11")
+    assert "already being put together" in again.text
+    await h.finished()
+    assert sorted(week for _trees, week in h.built) == [11, 13]
+    # The stand-in report always says week 9; what counts is that both arrived.
+    assert sum(sent.startswith("📅 <b>Week") for sent in h.sent) == 2
+
+
+async def test_a_week_far_back_shows_the_weeks_around_it(tmp_path):
+    h = Weekly(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+    reply = await h.say("/week 2")
+    labels = all_labels(reply)
+    assert "✅ Week 2 · 12.09–19.09" in labels
+    assert "Newest: week 13 ▶️" in labels
+    assert all(len(data.encode()) <= 64 for row in reply.buttons for _label, data in row)
+    await h.finished()
 
 
 async def test_saturday_reports_are_sent_once_each(tmp_path):

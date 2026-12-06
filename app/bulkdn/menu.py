@@ -2453,6 +2453,10 @@ def _weekly_report(config: Config) -> None:
     latest = weekly.last_finished_week(dt.datetime.now(dt.timezone.utc))
     start, end = weekly.week_window(latest)
     print(f"\n  last finished AURA week: {latest}  ({start:%b %d %H:%M} -> {end:%b %d %H:%M} UTC)")
+    print("  earlier weeks:")
+    for number in range(latest - 1, max(0, latest - 8), -1):
+        week_start, week_end = weekly.week_window(number)
+        print(f"    {number:>3}  {week_start:%b %d} -> {week_end:%b %d}")
     print("  (the automatic Saturday report is a switch in Telegram -> Weekly report)")
     answer = _ask(f"  week number (Enter = {latest}, 0 = back): ").strip()
     if answer == "0":
