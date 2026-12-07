@@ -716,6 +716,11 @@ class Runtime:
             margin[session.name] = float(account.get("availableMargin") or 0.0)
 
         if self.config.mode == "auto-spread":
+            if self.config.auto_spread.markets_per_cycle == 2:
+                # A pair holds two markets at once on every account, so each
+                # market is sized against half of what the account has.
+                margin = {name: value / 2 for name, value in margin.items()}
+                log.info("sizing: pairs -- each market against half of each account's margin")
             self._size_each(legs, prices, margin)
             return
 

@@ -211,6 +211,25 @@ comment (`#   - SPACEX`).
 **Close all** and **Status** cover every market an account has a position or an
 order in, so auto-spread's markets are closed with the rest.
 
+**Pairs** (`auto_spread.markets_per_cycle: 2`, or ⚙️ Settings → 🔀 Auto-spread →
+Markets per cycle): every group trades two markets at once -- the opener long the
+one auto-spread ranks first and short the one it ranks second, the sub hedging
+each as usual, both opened in IOC slices. Each account then holds two opposite
+positions, which offset a move of the whole market, and each market's size is
+worked out against half of each account's margin. A pair opens only while two
+markets pass the spread and depth rules; its accounts go back to the pool once
+both legs have closed.
+
+**Stacking** (`auto_spread.max_mmr`, or ⚙️ Settings → 🔀 Auto-spread → Stack up
+to MMR): with every account already in a group, another group opens on the same
+accounts -- on markets none of their groups trades -- as long as each account's
+margin used, plus the new group's full margin at its leverage, stays within
+that share of its equity, e.g. `0.6`. One opens at a time, each once the one
+before it has finished opening. The exchange nets opposite positions against
+each other, so the margin actually used ends below the estimate. `0` (the
+default) keeps one group per pair of accounts. `pool.max_groups` still caps
+how many groups trade at once.
+
 Choose it in Telegram with **🎛 Mode → auto-spread → TradFi / Crypto / All**, or
 in **Configuration → Mode**. Startup takes a few
 seconds longer: every candidate market is priced, and its leverage is set on

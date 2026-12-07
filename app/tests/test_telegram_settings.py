@@ -211,6 +211,9 @@ def _changed(setting, value):
     """A different value of the same kind, inside what the loader accepts."""
     low = getattr(value, "low", value) or 0
     high = getattr(value, "high", value) or 0
+    if setting.id == "ammr":
+        # A share of equity: below 1, and 0 means off.
+        return "0.6"
     if setting.kind == "int":
         return str(int(high) + 1)
     if setting.kind == "span":

@@ -76,6 +76,8 @@ log = logging.getLogger(__name__)
 DOUBT_WINDOW_S = 120.0
 # How often auto-spread says again that no market is narrow enough.
 AUTO_SPREAD_SAY_AGAIN_S = 60.0
+# The least time between two reads of the accounts' margin for stacking.
+STACK_CHECK_S = 5.0
 
 # A fill that reaches us this much later than its socket's usual delay says the
 # socket is running behind; the socket is then distrusted for this long, renewed
@@ -382,6 +384,8 @@ class Strategy:
         # given a seed here without reaching into every other user of
         # `random` in the process.
         self._rng = random.Random()
+        # When stacking last read the accounts' margin. See `_stack_group`.
+        self._stack_checked_at = 0.0
 
     @property
     def all_sessions(self) -> list[AccountSession]:
@@ -3038,9 +3042,22 @@ class Strategy:
         if restored is None:
             restored = self.restore_groups()
         self._forget_finished_groups({key for _i, _g, key in restored})
-        for group_id, group, _key in restored:
-            size = self.state.leg(self.group_key(group_id, group.symbol)).target_size
-            running.add(asyncio.create_task(self._run_group(group_id, group, size)))
+        # The legs of one group resume together: a pair is two legs under one
+        # id, and either released alone would hand back accounts the other is
+        # still trading on.
+        by_id: dict[int, dict[str, Group]] = {}
+        for group_id, group, key in restored:
+            by_id.setdefault(group_id, {})[key] = group
+        for group_id, legs in by_id.items():
+            if len(legs) == 1:
+                (key, group), = legs.items()
+                size = self.state.leg(key, group.symbol).target_size
+                running.add(asyncio.create_task(self._run_group(group_id, group, size)))
+            else:
+                running.add(asyncio.create_task(self._run_pair(
+                    group_id, legs,
+                    {key: self.state.leg(key, g.symbol).target_size for key, g in legs.items()},
+                )))
         # Groups this run has started, resumed ones included. `cycles` is
         # counted here because a drawn group lives for exactly one cycle under
         # a key of its own: the per-leg count in `_run_leg` never passed 1,
@@ -3070,6 +3087,25 @@ class Strategy:
                         started, self.config.cycles,
                     )
                     break
+
+                if (
+                    self.pairing is not None
+                    and not self.pairing.can_draw()
+                    and await self._stack_group(running, sizes)
+                ):
+                    started += 1
+                    self.state.groups_started = started
+                    self._persist()
+                    continue
+
+                if self.pairing is not None and self._pairs:
+                    if self._draw_pair(running, sizes):
+                        started += 1
+                        self.state.groups_started = started
+                        self._persist()
+                    else:
+                        await asyncio.sleep(self.config.chase_interval_s)
+                    continue
 
                 drawn = None
                 if self.pairing is not None:
@@ -3116,6 +3152,202 @@ class Strategy:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
 
+    async def _stack_group(self, running: set, sizes: dict[str, float]) -> bool:
+        """Open one more group on accounts already trading, if their margin allows.
+
+        Only in auto-spread with `auto_spread.max_mmr` set, and one at a time:
+        while any leg is still opening, its margin is not on the accounts yet,
+        so nothing is stacked until it has. The new group trades markets the
+        accounts' other groups do not, picked by the usual rule, and opens only
+        if every account's margin used, plus the new group's full margin at
+        its leverage, stays within `max_mmr` of its equity. The exchange nets
+        opposite positions against each other, so what it then uses is less.
+        """
+        settings = getattr(self.config, "auto_spread", None)
+        limit = getattr(settings, "max_mmr", 0.0)
+        if not limit or getattr(self.config, "mode", None) != "auto-spread" or not self._groups:
+            return False
+        if len(self.pairing.active) >= self.pairing.max_groups:
+            return False
+        now = time.monotonic()
+        if now - self._stack_checked_at < STACK_CHECK_S:
+            return False
+        if any(
+            (leg := self.state.legs.get(key)) is not None and leg.phase == Phase.OPEN
+            for key in self._groups
+        ):
+            return False
+        self._stack_checked_at = now
+
+        by_accounts: dict[tuple, list[str]] = {}
+        for key, group in self._groups.items():
+            by_accounts.setdefault(tuple(group.accounts), []).append(key)
+        for accounts, keys in by_accounts.items():
+            trading = frozenset(self._groups[key].symbol for key in keys)
+            if self._pairs:
+                pick = self._next_pair(trading)
+            else:
+                single = self._auto_market(trading)
+                pick = (single,) if single is not None else None
+            if pick is None:
+                continue
+            needed = sum(self._leg_margin(symbol, sizes) for symbol in pick)
+            now_used, after = await self._margin_ratio(accounts, needed)
+            if after is None or after > limit:
+                if after is not None:
+                    log.info(
+                        "stacking: margin %.0f%% now, about %.0f%% with %s -- above %.0f%%, "
+                        "not opening more", now_used * 100, after * 100,
+                        "+".join(pick), limit * 100,
+                    )
+                continue
+            base = self._groups[keys[0]]
+            first_is_buy = self._rng.random() < 0.5
+            groups = [
+                Group(
+                    symbol=symbol, maker=base.maker, takers=base.takers, shares=base.shares,
+                    maker_is_buy=first_is_buy if index == 0 else not first_is_buy,
+                )
+                for index, symbol in enumerate(pick)
+            ]
+            group_id = self.pairing.stack(groups[0])
+            if group_id is None:
+                return False
+            log.info(
+                "stacking group %d on %s: margin %.0f%% now, about %.0f%% with it "
+                "(limit %.0f%%)", group_id, "+".join(pick),
+                now_used * 100, after * 100, limit * 100,
+            )
+            if len(groups) == 1:
+                running.add(asyncio.create_task(
+                    self._run_group(group_id, groups[0], sizes[groups[0].symbol])
+                ))
+            else:
+                legs = {self.group_key(group_id, g.symbol): g for g in groups}
+                running.add(asyncio.create_task(self._run_pair(
+                    group_id, legs, {key: sizes[g.symbol] for key, g in legs.items()}
+                )))
+            return True
+        return False
+
+    def _leg_margin(self, symbol: str, sizes: dict[str, float]) -> float:
+        """A leg's full margin: its planned size at today's price over its leverage."""
+        leg = next((leg for leg in self.config.active_legs if leg.symbol == symbol), None)
+        leverage = (leg.leverage if leg is not None and leg.leverage else None) or \
+            getattr(self.config.auto_spread, "leverage", 1.0) or 1.0
+        price = self.feed.reference_price(symbol) or 0.0
+        return sizes.get(symbol, 0.0) * price / leverage
+
+    async def _margin_ratio(self, accounts, needed: float) -> tuple[float, float | None]:
+        """(the worst account's margin used / equity now, and with `needed` more).
+
+        None for the second when an account could not be read: nothing is
+        stacked on a guess.
+        """
+        reads = await asyncio.gather(
+            *(asyncio.to_thread(self.sessions[pubkey].full_account) for pubkey in accounts),
+            return_exceptions=True,
+        )
+        now_used = after = 0.0
+        for pubkey, account in zip(accounts, reads, strict=True):
+            if isinstance(account, BaseException):
+                log.warning("stacking: could not read %s's margin: %s",
+                            self._name_of(pubkey), describe(account))
+                return 0.0, None
+            margin = account.get("margin") or {}
+            equity = float(margin.get("totalMargin") or 0.0) + float(margin.get("unrealizedPnl") or 0.0)
+            used = float(margin.get("marginUsed") or 0.0)
+            if equity <= 0:
+                return 0.0, None
+            now_used = max(now_used, used / equity)
+            after = max(after, (used + needed) / equity)
+        return now_used, after
+
+    def _draw_pair(self, running: set, sizes: dict[str, float]) -> bool:
+        """Draw the next pair and start it. False when none can open yet.
+
+        One group of accounts, two legs: the opener long one market and short
+        the other, which side is which drawn by a coin; its partner hedges
+        each as any leg is hedged.
+        """
+        if not self.pairing.can_draw():
+            return False
+        picked = self._next_pair()
+        if picked is None:
+            return False
+        first, second = picked
+        first_is_buy = self._rng.random() < 0.5
+        drawn = self.pairing.draw(first, maker_is_buy=first_is_buy)
+        if drawn is None:
+            return False
+        group_id, group = drawn
+        legs = {
+            self.group_key(group_id, first): group,
+            self.group_key(group_id, second): Group(
+                symbol=second,
+                maker=group.maker,
+                takers=group.takers,
+                shares=group.shares,
+                maker_is_buy=not first_is_buy,
+            ),
+        }
+        running.add(asyncio.create_task(self._run_pair(
+            group_id, legs, {key: sizes[g.symbol] for key, g in legs.items()}
+        )))
+        return True
+
+    async def _run_pair(
+        self, group_id: int, legs: dict[str, Group], sizes: dict[str, float]
+    ) -> None:
+        """One cycle of a pair: both legs, side by side, then the accounts back.
+
+        Each leg is an ordinary group leg -- opened in IOC slices, hedged on
+        the partner, held, closed -- on its own clock, so a slow book on one
+        does not hold up the other. The accounts go back to the pool only once
+        both have finished: until then one of them still holds a position.
+        """
+        for key, group in legs.items():
+            self._groups[key] = group
+            self._group_ids[key] = group_id
+            leg = self.state.leg(key, group.symbol)
+            leg.group_id = group_id
+            leg.maker = group.maker
+            leg.takers = list(group.takers)
+            leg.shares = list(group.shares)
+            leg.maker_is_buy = group.maker_is_buy
+            if leg.offset_bps is None:
+                leg.offset_bps = self._offset_for_cycle(group.symbol)
+        self._persist()
+        long_leg = next((g for g in legs.values() if g.maker_is_buy), None)
+        short_leg = next((g for g in legs.values() if not g.maker_is_buy), None)
+        log.info(
+            "=== group %d drawn: pair, %s long / %s short on %s, hedged on %s ===",
+            group_id,
+            long_leg.symbol if long_leg else "-", short_leg.symbol if short_leg else "-",
+            self._name_of(next(iter(legs.values())).maker),
+            ",".join(self._name_of(p) for p in next(iter(legs.values())).takers),
+        )
+        try:
+            await asyncio.gather(*(
+                self._run_leg(key, sizes[key], once=True) for key in legs
+            ))
+        finally:
+            mid_cycle = any(
+                (leg := self.state.legs.get(key)) is not None
+                and leg.phase not in (Phase.IDLE, Phase.COMPLETE)
+                for key in legs
+            )
+            if mid_cycle:
+                # Still holding: it stays registered, as `_run_group` explains.
+                log.info("=== group %d ended mid-cycle ===", group_id)
+            else:
+                if self.pairing is not None:
+                    self.pairing.release(group_id)
+                for key in legs:
+                    self._groups.pop(key, None)
+                    self._group_ids.pop(key, None)
+                log.info("=== group %d released ===", group_id)
+
     def _next_market(self) -> str | None:
         """The market the next group trades, or None to open nothing yet.
 
@@ -3126,11 +3358,24 @@ class Strategy:
         if self.config.mode != "auto-spread":
             symbol = self._rng.choice(self.symbols)
             return None if self._market_paused(symbol) else symbol
+        return self._auto_market()
+
+    def _auto_market(self, exclude: frozenset = frozenset()) -> str | None:
+        seen = self._auto_seen(exclude)
+        best = self._auto_choose(seen)
+        self._auto_second = None
+        self._note_auto_pick(best, seen)
+        return best.symbol if best is not None else None
+
+    def _auto_seen(self, exclude: frozenset = frozenset()) -> list:
+        """Every market's book that auto-spread may weigh now: not paused, and
+        deep enough for one minimum order inside the slippage band. `exclude`
+        are markets the accounts in question already trade."""
         taking = self.config.taking
         specs = getattr(self.feed, "specs", None) or {}
         seen = []
         for symbol in self.symbols:
-            if self._market_paused(symbol):
+            if symbol in exclude or self._market_paused(symbol):
                 continue
             measured = autospread.measure(
                 self.feed, symbol, taking.max_slippage_bps, taking.levels
@@ -3139,14 +3384,49 @@ class Strategy:
                 measured, specs.get(symbol), taking.depth_fraction
             ):
                 seen.append(measured)
+        return seen
+
+    def _auto_choose(self, seen, *, note_slices: bool = True):
+        """The market auto-spread's rule picks among `seen`. See `autospread.pick`."""
+        taking = self.config.taking
         sizes = self._cycle_usd(seen)
         best = autospread.pick(seen, taking.max_spread_bps, sizes, taking.depth_fraction)
-        self._auto_slices = (
-            autospread.slices_needed(best, sizes.get(best.symbol, 0.0), taking.depth_fraction)
-            if best is not None else None
+        if note_slices:
+            self._auto_slices = (
+                autospread.slices_needed(best, sizes.get(best.symbol, 0.0), taking.depth_fraction)
+                if best is not None else None
+            )
+        return best
+
+    @property
+    def _pairs(self) -> bool:
+        """Whether each auto-spread group trades a pair of markets."""
+        settings = getattr(self.config, "auto_spread", None)
+        return (
+            getattr(self.config, "mode", None) == "auto-spread"
+            and getattr(settings, "markets_per_cycle", 1) == 2
         )
-        self._note_auto_pick(best, seen)
-        return best.symbol if best is not None else None
+
+    def _next_pair(self, exclude: frozenset = frozenset()) -> tuple[str, str] | None:
+        """The two markets the next pair trades, or None to open nothing yet.
+
+        The first is the market auto-spread would pick alone; the second is the
+        one its rule picks among the rest. With only one market within the
+        limits, no pair opens: half a pair is a single market, and the offset
+        between the two positions is the point of trading a pair.
+        """
+        seen = self._auto_seen(exclude)
+        first = self._auto_choose(seen)
+        second = (
+            self._auto_choose([s for s in seen if s.symbol != first.symbol], note_slices=False)
+            if first is not None else None
+        )
+        self._auto_second = second
+        if first is not None and second is None:
+            self._note_auto_pick(None, seen, alone=first)
+            return None
+        self._note_auto_pick(first, seen)
+        return (first.symbol, second.symbol) if first is not None else None
 
     def _cycle_usd(self, seen) -> dict[str, float]:
         """Each measured market's cycle size, in dollars at its price now.
@@ -3163,23 +3443,30 @@ class Strategy:
                 sizes[book.symbol] = leg.size * book.price
         return sizes
 
-    def _note_auto_pick(self, best, seen) -> None:
-        """Log auto-spread's choice when it changes, and keep it for the status."""
+    def _note_auto_pick(self, best, seen, alone=None) -> None:
+        """Log auto-spread's choice when it changes, and keep it for the status.
+
+        `alone` is the one market within the limits when a pair needs two.
+        """
         last = getattr(self, "_auto_pick", None)
         self._auto_pick = best
         if best is not None:
             self._auto_waiting = None
+            second = getattr(self, "_auto_second", None)
             if last is None or last.symbol != best.symbol:
                 log.info(
-                    "auto-spread: next groups on %s -- the narrowest that takes the "
+                    "auto-spread: next groups on %s%s -- the narrowest that takes the "
                     "cycle's size in the fewest slices", best.describe(),
+                    f" paired with {second.describe()}" if second is not None else "",
                 )
             return
         narrowest = min(seen, key=lambda s: s.spread_bps, default=None)
-        why = (
-            f"narrowest is {narrowest.describe()}" if narrowest is not None
-            else "no book has been heard yet"
-        )
+        if alone is not None:
+            why = f"only {alone.describe()} is within it, and a pair needs two"
+        elif narrowest is not None:
+            why = f"narrowest is {narrowest.describe()}"
+        else:
+            why = "no book has been heard yet"
         self._auto_waiting = why
         now = time.monotonic()
         said = getattr(self, "_auto_said_at", None)
@@ -3194,11 +3481,13 @@ class Strategy:
         kind = autospread.KIND_LABELS.get(self.config.auto_spread.markets, "")
         best = getattr(self, "_auto_pick", None)
         if best is not None:
+            second = getattr(self, "_auto_second", None)
+            pick = best.describe() + (f" + {second.describe()}" if second is not None else "")
             slices = getattr(self, "_auto_slices", None)
             if slices:
                 many = "many" if slices == float("inf") else f"~{max(1, round(slices))}"
-                return f"auto-spread {kind}: {best.describe()}, {many} slice(s) a side"
-            return f"auto-spread {kind}: {best.describe()}"
+                return f"auto-spread {kind}: {pick}, {many} slice(s) a side"
+            return f"auto-spread {kind}: {pick}"
         waiting = getattr(self, "_auto_waiting", None)
         if waiting:
             return (f"auto-spread {kind}: waiting for a spread within "

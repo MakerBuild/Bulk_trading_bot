@@ -147,6 +147,23 @@ class Pairing:
     busy: set[str] = field(default_factory=set)
     active: dict[int, Group] = field(default_factory=dict)
     _next_id: int = 0
+    # How many active groups each busy account is in. One, unless groups are
+    # stacked on the same accounts (`stack`), each on markets of its own.
+    _uses: dict[str, int] = field(default_factory=dict)
+
+    def _take(self, accounts) -> None:
+        for account in accounts:
+            self._uses[account] = self._uses.get(account, 0) + 1
+            self.busy.add(account)
+
+    def _give(self, accounts) -> None:
+        for account in accounts:
+            left = self._uses.get(account, 1) - 1
+            if left > 0:
+                self._uses[account] = left
+            else:
+                self._uses.pop(account, None)
+                self.busy.discard(account)
 
     @property
     def free(self) -> list[str]:
@@ -236,7 +253,7 @@ class Pairing:
         )
         self._next_id += 1
         self.active[self._next_id] = group
-        self.busy.update(group.accounts)
+        self._take(group.accounts)
         return self._next_id, group
 
     def _draw_own_tree(
@@ -259,8 +276,23 @@ class Pairing:
         )
         self._next_id += 1
         self.active[self._next_id] = group
-        self.busy.update(group.accounts)
+        self._take(group.accounts)
         return self._next_id, group
+
+    def stack(self, group: Group) -> int | None:
+        """A new group on accounts already trading, or None at the cap.
+
+        The caller has checked that the accounts have the margin for it and
+        that it trades markets none of their other groups trade: a position
+        is per account and market, so two groups on one market of one
+        account would compute their hedges from the same position.
+        """
+        if len(self.active) >= self.max_groups:
+            return None
+        self._next_id += 1
+        self.active[self._next_id] = group
+        self._take(group.accounts)
+        return self._next_id
 
     def reserve(self, group_id: int, group: Group) -> None:
         """Put a group back as it was, without drawing it.
@@ -270,8 +302,11 @@ class Pairing:
         instead would let a second group form on accounts that are mid-cycle,
         and the two would compute their hedges from the same positions.
         """
+        # Once per group: a pair is two legs under one id, and each is put
+        # back on its own.
+        if group_id not in self.active:
+            self._take(group.accounts)
         self.active[group_id] = group
-        self.busy.update(group.accounts)
         self._next_id = max(self._next_id, group_id)
 
     def skip_ids_through(self, group_id: int) -> None:
@@ -290,6 +325,6 @@ class Pairing:
         group = self.active.pop(group_id, None)
         if group is None:
             return None
-        self.busy.difference_update(group.accounts)
+        self._give(group.accounts)
         return group
 

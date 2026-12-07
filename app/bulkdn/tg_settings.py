@@ -105,6 +105,14 @@ SECTIONS: dict[str, tuple[str, list[Setting]]] = {
         Setting("alev", "auto_spread", "leverage", "Leverage", "number",
                 "1-50 for those markets, capped by each market's own maximum",
                 lambda c: c.auto_spread.leverage),
+        Setting("apair", "auto_spread", "markets_per_cycle", "Markets per cycle", "int",
+                "1 = one market; 2 = a pair: long one, short another, each sized "
+                "against half the margin",
+                lambda c: c.auto_spread.markets_per_cycle),
+        Setting("ammr", "auto_spread", "max_mmr", "Stack up to MMR", "number",
+                "open more groups on the same accounts while margin used / equity "
+                "stays within this, e.g. 0.6; 0 = one group at a time",
+                lambda c: c.auto_spread.max_mmr),
     ]),
     "pause": ("⏸ Pause on big moves", [
         Setting("move", "pause", "max_move_bps", "Pause on move, bps", "number",

@@ -189,6 +189,11 @@ class Dispatcher:
     _note_auto_pick = Strategy._note_auto_pick
     _auto_status = Strategy._auto_status
     _cycle_usd = Strategy._cycle_usd
+    _auto_seen = Strategy._auto_seen
+    _auto_market = Strategy._auto_market
+    _auto_choose = Strategy._auto_choose
+    _next_pair = Strategy._next_pair
+    _pairs = Strategy._pairs
 
     def __init__(self, books, paused=(), sizes=None):
         self.config = types.SimpleNamespace(

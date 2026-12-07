@@ -70,6 +70,12 @@ auto_spread:
   markets: all
   notional_usd: 100
   leverage: 10
+  # 2 = a pair each cycle: long one market, short another, each sized against
+  # half the margin. 1 = one market.
+  markets_per_cycle: 1
+  # Open more groups on the same accounts, each on markets of its own, while
+  # margin used / equity stays within this (e.g. 0.6). 0 = one at a time.
+  max_mmr: 0
   tradfi:
     - CRCL
     - MSTR

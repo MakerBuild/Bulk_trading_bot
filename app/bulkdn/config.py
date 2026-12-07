@@ -470,8 +470,27 @@ class AutoSpreadConfig:
     leverage: float = 10.0
     tradfi: tuple[str, ...] | None = None
     crypto: tuple[str, ...] | None = None
+    # 1: each group trades one market. 2: a pair -- the opener long one market
+    # and short another, its sub the mirror of both -- so each account holds
+    # two opposite positions that offset a move of the whole market.
+    markets_per_cycle: int = 1
+    # Open further groups on accounts already trading, on markets of their
+    # own, while each account's margin used stays within this share of its
+    # equity, the new group counted in at its full margin. 0: one group per
+    # pair of accounts at a time.
+    max_mmr: float = 0.0
 
     def validate(self) -> None:
+        if not 0.0 <= self.max_mmr < 1.0:
+            raise ConfigError(
+                "auto_spread.max_mmr must be 0 (off) or below 1, like 0.6 -- the share "
+                f"of each account's equity its margin may use; got {self.max_mmr:g}"
+            )
+        if self.markets_per_cycle not in (1, 2):
+            raise ConfigError(
+                "auto_spread.markets_per_cycle must be 1 (one market) or 2 (a pair: one "
+                f"long, one short), got {self.markets_per_cycle}"
+            )
         if self.markets not in AUTO_SPREAD_KINDS:
             raise ConfigError(
                 "auto_spread.markets must be 'tradfi', 'crypto' or 'all', got "
@@ -1050,7 +1069,9 @@ _TOP_KEYS = frozenset({
     "state_file", "log_level", "http_url", "ws_url", "telegram", "access",
     "pause", "taking", "excluded_accounts", "auto_spread",
 })
-_AUTO_SPREAD_KEYS = frozenset({"markets", "notional_usd", "leverage", "tradfi", "crypto"})
+_AUTO_SPREAD_KEYS = frozenset({
+    "markets", "notional_usd", "leverage", "tradfi", "crypto", "markets_per_cycle", "max_mmr",
+})
 _TAKER_KEYS = frozenset({
     "max_slippage_bps", "max_spread_bps", "depth_fraction", "slice_interval_s",
     "fill_wait_s", "poll_interval_s", "levels",
@@ -1414,7 +1435,23 @@ def _auto_spread_from_dict(raw: Any) -> AutoSpreadConfig:
         ),
         tradfi=_ticker_list(raw, "tradfi"),
         crypto=_ticker_list(raw, "crypto"),
+        markets_per_cycle=_whole(raw, "markets_per_cycle", default.markets_per_cycle),
+        max_mmr=(
+            default.max_mmr if raw.get("max_mmr") is None
+            else _as_float(raw["max_mmr"], "auto_spread.max_mmr")
+        ),
     )
+
+
+def _whole(raw: dict, key: str, default: int) -> int:
+    """`auto_spread.<key>` as a whole number, or `default` when absent."""
+    value = raw.get(key)
+    if value is None:
+        return default
+    number = _as_float(value, f"auto_spread.{key}")
+    if not number.is_integer():
+        raise ConfigError(f"auto_spread.{key} must be a whole number, got {value!r}")
+    return int(number)
 
 
 def _ticker_list(raw: dict, key: str) -> tuple[str, ...] | None:
