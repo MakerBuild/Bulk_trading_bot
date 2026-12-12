@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import datetime as dt
 import html
 import io
@@ -70,6 +71,8 @@ _BOT_LOG = logging.getLogger("bulkdn")
 
 # How long a confirmation stays good.
 CONFIRM_TTL_S = 60.0
+# How long a close by the book waits on spreads before giving up.
+BOOK_CLOSE_TIMEOUT_S = 900.0
 # Seconds Telegram holds a getUpdates open waiting for a message.
 POLL_TIMEOUT_S = 25
 # A reply is one message -- and on a refresh, one EDITED message -- so it cannot
@@ -166,7 +169,7 @@ HELP = (
     "📊 Status -- the run, or positions and orders when idle\n"
     "▶️ Run -- start a run with the targets in settings.yaml\n"
     "⏹ Stop -- stop the run and cancel its orders; positions stay\n"
-    "🛑 Close all -- close every position at market (stops a run first)\n"
+    "🛑 Close all -- close every position, at market or by the book (stops a run first)\n"
     "🎛 Mode -- multi, single, delta-neutral or auto-spread, for the next run\n"
     "👥 Accounts -- switch accounts on or off for the next run\n"
     "📜 Log -- the last lines of logs.txt\n"
@@ -549,6 +552,8 @@ class Controller:
         self.pending = None
         if action == "cancel":
             return Reply("Cancelled.")
+        if action == "closebook" and pending.action == "close":
+            return self._execute(dataclasses.replace(pending, action="closebook"))
         if action != pending.action:
             return Reply("⌛ This button has expired. Ask again.")
         return self._execute(pending)
@@ -652,8 +657,13 @@ class Controller:
         code = self._new_pending("close")
         first = "Stop the current run, then close" if self.busy else "Close"
         return Reply(
-            f"{first} <b>every position at market</b> on every account ({self.mode_word})?",
-            [[("✅ Yes, close all", f"close:{code}"), ("❌ Cancel", f"cancel:{code}")]],
+            f"{first} <b>every position</b> on every account ({self.mode_word})?\n"
+            "<b>At market</b>: done in seconds, walks the book.\n"
+            "<b>By book</b>: like a delta-neutral exit -- waits for the spread, "
+            "IOC slices sized to the book, each hedged at once. Gives up after "
+            f"{BOOK_CLOSE_TIMEOUT_S / 60:g} min.",
+            [[("✅ At market", f"close:{code}"), ("📖 By book", f"closebook:{code}")],
+             [("❌ Cancel", f"cancel:{code}")]],
         )
 
     def _ask_mode(self) -> Reply:
@@ -1521,6 +1531,15 @@ class Controller:
             previous = self.work if self.busy else None
             self._start("close", self._do_close(previous))
             return Reply("🛑 Closing every position at market -- I will report when done.")
+        if pending.action == "closebook":
+            if self.busy and self.work_kind == "close":
+                return Reply("A close is already in progress.")
+            previous = self.work if self.busy else None
+            self._start("close", self._do_close(previous, by_book=True))
+            return Reply(
+                "📖 Closing every position by the book -- waiting for spreads inside "
+                "Max spread. I will report when done."
+            )
         if pending.action == "transfer":
             if self.busy:
                 return Reply(f"A {self.work_kind} started meanwhile -- nothing was sent.")
@@ -1561,7 +1580,7 @@ class Controller:
             self.strategy = None
             self._strategy_ready.clear()
 
-    async def _do_close(self, running: asyncio.Task | None) -> None:
+    async def _do_close(self, running: asyncio.Task | None, by_book: bool = False) -> None:
         if running is not None:
             # A run still starting has no strategy to stop yet. Waiting on the
             # task alone would wait out the whole run, so the stop is sent the
@@ -1585,7 +1604,13 @@ class Controller:
         if self.alerts is not None:
             self.alerts.attach(_BOT_LOG)
         try:
-            code = await self.flatten_fn(copy.deepcopy(self.config), self.dry_run)
+            if by_book:
+                code = await self.flatten_fn(
+                    copy.deepcopy(self.config), self.dry_run,
+                    by_book=True, timeout_s=BOOK_CLOSE_TIMEOUT_S,
+                )
+            else:
+                code = await self.flatten_fn(copy.deepcopy(self.config), self.dry_run)
         except Exception as exc:  # noqa: BLE001 - reported
             log.exception("close started from telegram failed")
             await self.send(f"⚠️ Close failed: {html.escape(describe(exc))} -- check Status now.")
@@ -1594,6 +1619,9 @@ class Controller:
             if self.alerts is not None:
                 self.alerts.detach(_BOT_LOG)
         verdict = "done" if code == 0 else f"finished with exit code {code}"
+        if by_book and code != 0:
+            verdict += (" -- out of time or something left open; the spread may have "
+                        "stayed wide. Close again by book, or at market")
         await self.send(f"🛑 Close {verdict}. Press Status to see what is left.")
 
     async def shutdown(self, timeout_s: float = 120.0) -> None:

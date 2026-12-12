@@ -302,7 +302,15 @@ run.bat check
 ```
 
 If something goes wrong mid-run, **Close All Positions** cancels every order and
-closes every account's positions, reduce-only.
+closes every account's positions, reduce-only: at market, with resting limit
+orders, or **by book** (`flatten --by-book`, Telegram **📖 By book**). By book
+closes the way a delta-neutral group exits: each market's longs are paired
+with its shorts across accounts and closed in IOC slices -- none while the
+spread is wider than `taking.max_spread_bps`, each within
+`taking.max_slippage_bps` and `depth_fraction` of the thinner side, and under
+80% of `risk.max_net_exposure_usd` -- every fill closed at once on the other
+account. What has no partner is closed alone after the pairs. It gives up
+after 15 minutes (`--book-timeout`) with the pairs still hedged.
 
 ---
 

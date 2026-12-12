@@ -48,6 +48,7 @@ from . import screen as screen_mod
 from .reconcile import (
     cancel_all_orders,
     flatten,
+    flatten_by_book,
     flatten_limit,
     sweep_dust,
     sync_positions_http,
@@ -1084,9 +1085,14 @@ def _report_cancel_failures(failures) -> bool:
 
 
 async def cmd_flatten(
-    config: Config, dry_run: bool, *, limit: bool = False, timeout_s: float = 300.0
+    config: Config, dry_run: bool, *, limit: bool = False, timeout_s: float = 300.0,
+    by_book: bool = False,
 ) -> int:
     """Cancel everything and close both accounts, reduce-only.
+
+    `by_book` closes the way a delta-neutral group exits: IOC slices sized to
+    the book and inside `taking`'s spread and slippage limits, each hedged on
+    the other account at once (`flatten_by_book`). It too can run out of time.
 
     `limit` posts resting orders at the front of the book instead of taking the
     spread. It is the cheaper close and the slower one, and it can run out of
@@ -1117,7 +1123,18 @@ async def cmd_flatten(
         cancel_failed = _report_cancel_failures(
             await cancel_all_orders(runtime.pool, runtime.symbols)
         )
-        if limit:
+        if by_book:
+            closed = await flatten_by_book(
+                runtime.sessions,
+                runtime.book,
+                runtime.feed,
+                runtime.symbols,
+                settings=config.taking,
+                max_net_exposure_usd=config.risk.max_net_exposure_usd,
+                timeout_s=timeout_s,
+                dry_run=dry_run,
+            )
+        elif limit:
             # From the first market switched on. `markets[0]` is whatever
             # happens to be first in the file, and it may be one switched off
             # months ago with a setting nobody has looked at since. One value
@@ -1212,9 +1229,14 @@ async def cmd_flatten(
 
         if not closed:
             print("")
-            print("  Limit close ran out of time -- positions are STILL OPEN.")
-            print("  The orders have been cancelled. Run it again, or close")
-            print("  at market if you need to be flat now.")
+            if by_book:
+                print("  Close by book ran out of time -- positions are STILL OPEN:")
+                print("  the spread stayed wider than taking.max_spread_bps, or the")
+                print("  book too thin. Run it again, or close at market.")
+            else:
+                print("  Limit close ran out of time -- positions are STILL OPEN.")
+                print("  The orders have been cancelled. Run it again, or close")
+                print("  at market if you need to be flat now.")
             return 1
         return 0
     finally:
@@ -1681,6 +1703,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="how long --limit waits before giving up (default: 300)",
     )
+    flat.add_argument(
+        "--by-book",
+        action="store_true",
+        help="close in IOC slices sized to the book, inside taking's spread and "
+             "slippage limits, each hedged on the other account at once",
+    )
+    flat.add_argument(
+        "--book-timeout",
+        type=float,
+        default=900.0,
+        metavar="SECONDS",
+        help="how long --by-book waits for a spread before giving up (default: 900)",
+    )
 
     xfer = sub.add_parser("transfer", help="move margin between master and sub-account")
     xfer.add_argument("--to", dest="to_pubkey", required=True, help="destination pubkey")
@@ -1798,7 +1833,8 @@ def main(argv: list[str] | None = None) -> int:
                     config,
                     dry_run,
                     limit=args.limit,
-                    timeout_s=args.limit_timeout,
+                    timeout_s=args.book_timeout if args.by_book else args.limit_timeout,
+                    by_book=args.by_book,
                 )
             )
         if args.command == "telegram":

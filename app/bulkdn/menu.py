@@ -2535,10 +2535,11 @@ def _configuration(config: Config, config_path: str) -> None:
 
 
 LIMIT_CLOSE_TIMEOUT_S = 300.0
+BOOK_CLOSE_TIMEOUT_S = 900.0
 
 
 def _close_all(config: Config) -> None:
-    """Close everything, at market or with resting limit orders.
+    """Close everything: at market, with resting limit orders, or by the book.
 
     Both are reduce-only, so neither can open a position. The difference is what
     they cost and what they promise:
@@ -2555,6 +2556,10 @@ def _close_all(config: Config) -> None:
     print("  3. limit close   -- REAL FUNDS, rests at the best price, no taker")
     print(f"                      fee. Gives up after "
           f"{LIMIT_CLOSE_TIMEOUT_S / 60:g} minutes if it cannot fill.")
+    print("  4. close by book -- REAL FUNDS, like a delta-neutral exit: waits for")
+    print("                      the spread, IOC slices sized to the book, each")
+    print(f"                      hedged at once. Gives up after "
+          f"{BOOK_CLOSE_TIMEOUT_S / 60:g} minutes.")
     print("  0. back")
 
     choice = _ask("\n  > ")
@@ -2576,6 +2581,21 @@ def _close_all(config: Config) -> None:
                 cmd_flatten(
                     config, dry_run=False, limit=True,
                     timeout_s=LIMIT_CLOSE_TIMEOUT_S,
+                )
+            )
+        else:
+            print("  aborted")
+    elif choice == "4":
+        if _confirm(
+            f"Close all positions by the book, giving up after "
+            f"{BOOK_CLOSE_TIMEOUT_S / 60:g} minutes."
+        ):
+            print("\n  Waiting for spreads inside taking.max_spread_bps. This can take")
+            print("  a while -- Ctrl+C stops it; whatever is left stays open.")
+            asyncio.run(
+                cmd_flatten(
+                    config, dry_run=False, by_book=True,
+                    timeout_s=BOOK_CLOSE_TIMEOUT_S,
                 )
             )
         else:

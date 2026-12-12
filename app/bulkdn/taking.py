@@ -75,7 +75,8 @@ NO_FILL_GRACE_S = 0.5
 # and the price moves between this slice and the next.
 REMAINDER_MARGIN = 1.05
 
-_FILLED = frozenset({OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED})
+FILLED_STATUSES = frozenset({OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED})
+_FILLED = FILLED_STATUSES
 
 
 # -- reading the book -------------------------------------------------------

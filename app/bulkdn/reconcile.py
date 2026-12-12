@@ -14,15 +14,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Sequence
 
 from .accounts import AccountSession, OrderRejected
+from .config import TakerConfig
 from .feed import MarketFeed
 from .hedger import Hedger, LegRoles
 from .marketdata import min_order_size, round_size, tradeable_size
 from .positions import PositionBook
 from .retry import describe
+from .taking import (
+    FILLED_STATUSES,
+    NO_FILL_GRACE_S,
+    SAY_AGAIN_S,
+    SLICE_SHARE_OF_EXPOSURE,
+    Wait,
+    plan_slice,
+)
 
 log = logging.getLogger(__name__)
 
@@ -671,3 +681,287 @@ async def flatten_limit(
         extra={"alert": True},
     )
     return False
+
+
+# -- closing by the book ----------------------------------------------------
+#
+# The third close, between the other two. `flatten` sends market orders: done
+# in seconds, but a large position walks the book and pays whatever is there.
+# `flatten_limit` rests at the touch and pays no taker fee, but each side of a
+# pair fills on its own, and the pair is one-sided in between. This one closes
+# the way a delta-neutral group exits at the end of its hold: it waits for the
+# spread to come inside `taking.max_spread_bps`, takes IOC slices sized to the
+# depth within `taking.max_slippage_bps`, and closes the other account's side
+# of each slice at once, so a hedged pair stays hedged all the way down.
+
+
+def pair_positions(held: dict[str, float]) -> tuple[list[tuple[str, str, float]], dict[str, float]]:
+    """Match one market's longs against its shorts, largest first.
+
+    `held` is account -> signed size. Returns ([(long, short, size)], what is
+    left over per account), the size the smaller of the two. Greedy: two
+    accounts holding the two halves of one group pair with each other, which
+    is what a delta-neutral run leaves; anything else pairs as well as it can
+    and the rest is closed on its own.
+    """
+    longs = sorted(((k, v) for k, v in held.items() if v > 0), key=lambda kv: -kv[1])
+    shorts = sorted(((k, -v) for k, v in held.items() if v < 0), key=lambda kv: -kv[1])
+    left = {k: abs(v) for k, v in held.items() if v}
+    pairs: list[tuple[str, str, float]] = []
+    i = j = 0
+    while i < len(longs) and j < len(shorts):
+        long_key, short_key = longs[i][0], shorts[j][0]
+        size = min(left[long_key], left[short_key])
+        pairs.append((long_key, short_key, size))
+        left[long_key] -= size
+        left[short_key] -= size
+        if left[long_key] <= 0:
+            i += 1
+        if left[short_key] <= 0:
+            j += 1
+    sign = {k: (1.0 if v > 0 else -1.0) for k, v in held.items() if v}
+    leftover = {k: sign[k] * v for k, v in left.items() if v > 0}
+    return pairs, leftover
+
+
+async def _await_change(
+    session: AccountSession, symbol: str, book: PositionBook, before: float, wait_s: float
+) -> None:
+    """Re-read `session` until its `symbol` position moves off `before`.
+
+    A slice or a hedge sized from a read that does not show the last one yet
+    would be sent twice. Gives up after `wait_s`: an IOC that found nothing
+    changes nothing, and the next read is the truth either way.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_s
+    while True:
+        await _read_what_can_be_read({session.pubkey: session}, book)
+        if book.effective(session.pubkey, symbol) != before or loop.time() >= deadline:
+            return
+        await asyncio.sleep(FLATTEN_READ_INTERVAL_S)
+
+
+class _BookCloser:
+    """One `flatten_by_book` call: its settings, its deadline, its log."""
+
+    def __init__(self, sessions, book, feed, settings, max_net_exposure_usd, deadline):
+        self.sessions = sessions
+        self.book = book
+        self.feed = feed
+        self.settings = settings
+        self.max_net_exposure_usd = max_net_exposure_usd
+        self.deadline = deadline
+        self._said: dict[str, tuple[str, float]] = {}
+
+    def _wait(self, key: str, reason: str) -> None:
+        now = time.monotonic()
+        kind = re.sub(r"[0-9][0-9.]*", "#", reason)
+        said = self._said.get(key)
+        if said is None or said[0] != kind or now - said[1] >= SAY_AGAIN_S:
+            self._said[key] = (kind, now)
+            log.info("close by book %s: waiting -- %s", key, reason)
+
+    def _plan(self, key: str, symbol: str, opener_buys: bool, remaining: float):
+        """The next slice, or None after saying why there is none yet."""
+        spec = self.feed.specs[symbol]
+        quote = self.feed.quote(symbol)
+        if quote.age_s > 15.0 or self.feed.book_age_s(symbol) > 15.0:
+            self._wait(key, "no fresh order book")
+            return None
+        if not quote.best_bid or not quote.best_ask:
+            self._wait(key, "no usable order book")
+            return None
+        cap = remaining
+        if self.max_net_exposure_usd is not None:
+            price = max(quote.best_bid, quote.best_ask)
+            cap = min(cap, self.max_net_exposure_usd * SLICE_SHARE_OF_EXPOSURE / price)
+        plan = plan_slice(
+            opener_buys=opener_buys,
+            bids=self.feed.levels(symbol, True, self.settings.levels),
+            asks=self.feed.levels(symbol, False, self.settings.levels),
+            spec=spec, remaining=remaining, cap=cap, settings=self.settings,
+        )
+        if isinstance(plan, Wait):
+            self._wait(key, plan.reason)
+            return None
+        return plan
+
+    async def _slice(self, session: AccountSession, symbol: str, is_buy: bool, plan) -> None:
+        """Send one reduce-only IOC slice and wait for a read to show it."""
+        before = self.book.effective(session.pubkey, symbol)
+        log.info(
+            "close by book: %s %s %.8f %s IOC<=%.8f  spread %.2fbps, depth %.8f/%.8f",
+            session.name, "BUY" if is_buy else "SELL", plan.size, symbol,
+            plan.limit_price, plan.spread_bps, plan.open_depth, plan.hedge_depth,
+        )
+        wait = self.settings.fill_wait_s
+        try:
+            responses = await session.take(
+                symbol, is_buy, plan.limit_price, plan.size, reduce_only=True,
+            )
+            if not any(r.status in FILLED_STATUSES for r in responses):
+                wait = min(wait, NO_FILL_GRACE_S)
+        except OrderRejected as exc:
+            log.warning("close by book: %s %s slice refused: %s", session.name, symbol, describe(exc))
+            wait = 0.0
+        except Exception as exc:  # noqa: BLE001 - no answer: it may have filled
+            # The read below is what says, and the hedge goes from it.
+            log.error("close by book: %s %s slice got no answer: %s",
+                      session.name, symbol, describe(exc))
+        await _await_change(session, symbol, self.book, before, wait)
+
+    async def close_pair(self, symbol: str, long: AccountSession, short: AccountSession) -> bool:
+        """Close `long` against `short` in `symbol`, hedged slice by slice."""
+        key = f"{symbol} {long.name}/{short.name}"
+        spec = self.feed.specs[symbol]
+        loop = asyncio.get_running_loop()
+        pair = {long.pubkey: long, short.pubkey: short}
+        await _read_what_can_be_read(pair, self.book)
+        start_net = (self.book.effective(long.pubkey, symbol)
+                     + self.book.effective(short.pubkey, symbol))
+        fresh = True
+        while True:
+            if not fresh:
+                await _read_what_can_be_read(pair, self.book)
+            fresh = True
+            held_long = self.book.effective(long.pubkey, symbol)
+            held_short = self.book.effective(short.pubkey, symbol)
+            floor = min_order_size(spec, self.feed.reference_price(symbol))
+
+            # The hedge first: whatever the last slice closed on one account
+            # is closed on the other before anything else goes out.
+            drift = (held_long + held_short) - start_net
+            hedge = round_size(abs(drift), spec)
+            if hedge >= floor:
+                hedger, is_buy, before = (
+                    (short, True, held_short) if drift < 0 else (long, False, held_long)
+                )
+                log.info("close by book: hedge %s %s %.8f %s at market",
+                         hedger.name, "BUY" if is_buy else "SELL", hedge, symbol)
+                try:
+                    await hedger.hedge_market(symbol, is_buy, hedge, reduce_only=True)
+                except Exception as exc:  # noqa: BLE001 - retried from a fresh read
+                    # Not given up on, and not stopped for the deadline: a
+                    # slice that filled is one-sided until this lands.
+                    log.error("close by book: hedge on %s %s failed: %s -- retrying",
+                              hedger.name, symbol, describe(exc))
+                    await asyncio.sleep(FLATTEN_RETRY_PAUSE_S)
+                await _await_change(hedger, symbol, self.book, before, FLATTEN_SETTLE_S)
+                fresh = False
+                continue
+
+            # Checked only once the pair is hedged: running out of time
+            # leaves it open, never one-sided.
+            if loop.time() >= self.deadline:
+                return False
+            remaining = round_size(min(max(held_long, 0.0), max(-held_short, 0.0)), spec)
+            if remaining < floor:
+                return True
+            plan = self._plan(key, symbol, False, remaining)
+            if plan is None:
+                await asyncio.sleep(self.settings.poll_interval_s)
+                continue
+            await self._slice(long, symbol, False, plan)
+            fresh = False
+
+    async def close_one(self, symbol: str, session: AccountSession) -> bool:
+        """Close what `session` holds in `symbol` with nothing to hedge it."""
+        key = f"{symbol} {session.name}"
+        spec = self.feed.specs[symbol]
+        loop = asyncio.get_running_loop()
+        fresh = False
+        while True:
+            if loop.time() >= self.deadline:
+                return False
+            if not fresh:
+                await _read_what_can_be_read({session.pubkey: session}, self.book)
+            fresh = True
+            held = self.book.effective(session.pubkey, symbol)
+            remaining = round_size(abs(held), spec)
+            if remaining < min_order_size(spec, self.feed.reference_price(symbol)):
+                return True
+            plan = self._plan(key, symbol, held < 0, remaining)
+            if plan is None:
+                await asyncio.sleep(self.settings.poll_interval_s)
+                continue
+            await self._slice(session, symbol, held < 0, plan)
+            fresh = False
+
+
+async def flatten_by_book(
+    sessions: dict[str, AccountSession],
+    book: PositionBook,
+    feed: MarketFeed,
+    symbols: Sequence[str],
+    *,
+    settings: TakerConfig,
+    max_net_exposure_usd: float | None = None,
+    timeout_s: float = 900.0,
+    dry_run: bool = False,
+) -> bool:
+    """Close every strategy position by the book. True if flat.
+
+    Each market's longs are matched against its shorts across accounts
+    (`pair_positions`). A pair is closed in reduce-only IOC slices on the long
+    side, each the size `taking` allows -- never while the spread is wider
+    than `max_spread_bps`, never past `max_slippage_bps`, never more than
+    `depth_fraction` of the thinner side, nor more than
+    `SLICE_SHARE_OF_EXPOSURE` of `max_net_exposure_usd` -- and every fill is
+    matched at once by a reduce-only market order on the short side. What
+    has no partner is closed after the pairs, in the same slices, alone.
+
+    Gives up at `timeout_s`, False, with what is left in the log: a market
+    that stays wide is a market this will not close, and closing it anyway is
+    the market close's job, not this one's.
+    """
+    await _read_what_can_be_read(sessions, book)
+    pairs: list[tuple[str, str, str, float]] = []
+    alone: list[tuple[str, str, float]] = []
+    for symbol in symbols:
+        if symbol not in feed.specs:
+            continue
+        held = {
+            pubkey: book.effective(pubkey, symbol) for pubkey in sessions
+            if book.effective(pubkey, symbol)
+        }
+        matched, leftover = pair_positions(held)
+        pairs += [(symbol, a, b, size) for a, b, size in matched]
+        alone += [(symbol, k, size) for k, size in leftover.items()]
+    if not pairs and not alone:
+        log.info("close by book: nothing open")
+        return True
+
+    for symbol, a, b, size in pairs:
+        log.info("close by book: %s %s long / %s short, %.8f hedged",
+                 symbol, sessions[a].name, sessions[b].name, size)
+    for symbol, k, size in alone:
+        log.info("close by book: %s %s %+.8f with nothing to hedge it",
+                 symbol, sessions[k].name, size)
+    if dry_run:
+        log.info("close by book: dry run -- nothing sent")
+        return True
+
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    closer = _BookCloser(sessions, book, feed, settings, max_net_exposure_usd, deadline)
+    done = True
+    # The largest first: if time runs out, it runs out on the small ones.
+    price = feed.reference_price
+    for symbol, a, b, _size in sorted(pairs, key=lambda p: -p[3] * price(p[0])):
+        done = await closer.close_pair(symbol, sessions[a], sessions[b]) and done
+    for symbol, k, _size in alone:
+        done = await closer.close_one(symbol, sessions[k]) and done
+
+    if not done:
+        await _read_what_can_be_read(sessions, book)
+        left = [
+            f"{session.name} {symbol}={book.effective(session.pubkey, symbol):+.8f}"
+            for session in sessions.values() for symbol in symbols
+            if symbol in feed.specs
+            and abs(book.effective(session.pubkey, symbol)) >= feed.specs[symbol].lot_size
+        ]
+        log.warning(
+            "close by book: out of time after %.0f min with %s still open -- "
+            "run it again, or close at market", timeout_s / 60, ", ".join(left) or "nothing",
+        )
+    return done
