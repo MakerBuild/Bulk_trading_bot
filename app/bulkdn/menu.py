@@ -1988,8 +1988,8 @@ def _ticker_universe(config: Config, kind: str) -> list[str]:
     except Exception as exc:
         print(f"  could not ask the exchange which markets it lists ({describe(exc)})")
         print("  showing the tickers in the settings and the shipped list")
-        written = getattr(config.auto_spread, kind) or ()
-        return sorted(dict.fromkeys([*shipped_tickers(kind), *map(autospread.base_of, written)]))
+        written = autospread.written_of(config.auto_spread, kind)
+        return sorted(dict.fromkeys([*shipped_tickers(kind), *written]))
     return autospread.ticker_universe(listed, config.auto_spread, kind)
 
 

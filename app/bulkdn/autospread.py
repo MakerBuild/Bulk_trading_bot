@@ -85,12 +85,25 @@ def wanted(symbol: str, settings: AutoSpreadConfig) -> bool:
     return tickers is None or named(symbol, tickers)
 
 
+def written_of(settings: AutoSpreadConfig, kind: str) -> list[str]:
+    """The tickers `kind`'s own list names that really are of that kind.
+
+    Every one in `tradfi` is a stock by definition. One in `crypto` may not
+    be: a stock listed before this build knew it was offered as a coin, may
+    have been switched on there, and stays in the file -- it is traded as a
+    stock and so is not offered as a coin again.
+    """
+    return [
+        base_of(ticker) for ticker in getattr(settings, kind) or ()
+        if kind == "tradfi" or asset_class(ticker, settings.tradfi or ()) == kind
+    ]
+
+
 def ticker_universe(symbols: Iterable[str], settings: AutoSpreadConfig, kind: str) -> list[str]:
     """Every ticker of `kind` to offer for switching: those among `symbols`
     (what the exchange lists) and those in the list itself, in name order."""
     found = [base_of(s) for s in symbols if asset_class(s, settings.tradfi or ()) == kind]
-    written = [base_of(t) for t in getattr(settings, kind) or ()]
-    return sorted(dict.fromkeys([*found, *written]))
+    return sorted(dict.fromkeys([*found, *written_of(settings, kind)]))
 
 
 def tickers_on(universe: Iterable[str], written: Iterable[str] | None) -> list[str]:

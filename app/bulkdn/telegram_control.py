@@ -1175,9 +1175,9 @@ class Controller:
                     self.files.exchange_markets, copy.deepcopy(self.config),
                 )
             except Exception as exc:  # noqa: BLE001 - reported, the shipped list shown
-                written = getattr(self.config.auto_spread, kind) or ()
+                written = autospread.written_of(self.config.auto_spread, kind)
                 universe = sorted(dict.fromkeys([
-                    *self.files.shipped_tickers(kind), *map(autospread.base_of, written),
+                    *self.files.shipped_tickers(kind), *written,
                 ]))
                 return universe, (f"⚠️ Could not read the exchange's markets "
                                   f"({html.escape(describe(exc))}): the shipped list is shown.\n")

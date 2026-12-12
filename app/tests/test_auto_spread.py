@@ -103,6 +103,16 @@ def test_a_stock_written_under_crypto_still_counts_as_a_stock():
     assert not autospread.wanted("QQQ-USD", AutoSpreadConfig(markets="crypto", crypto=("QQQ",)))
 
 
+def test_a_stock_written_under_crypto_is_offered_as_a_stock_only():
+    settings = AutoSpreadConfig(crypto=("QQQ", "NET", "HYPE"))
+    listed = {s: {"symbol": s, "status": "TRADING"} for s in ("QQQ-USD", "NET-USD", "HYPE-USD")}
+    assert autospread.ticker_universe(listed, settings, "crypto") == ["HYPE"]
+    assert autospread.ticker_universe(listed, settings, "tradfi") == ["NET", "QQQ"]
+    assert autospread.written_of(settings, "crypto") == ["HYPE"]
+    # Named in tradfi, a ticker is a stock whatever the build knows.
+    assert autospread.written_of(AutoSpreadConfig(tradfi=("NEWCO",)), "tradfi") == ["NEWCO"]
+
+
 def test_a_stock_the_list_does_not_know_can_be_named():
     assert autospread.asset_class("NEWCO-USD", extra=["NEWCO-USD"]) == "tradfi"
     assert autospread.asset_class("NEWCO-USD", extra=["newco"]) == "tradfi"
