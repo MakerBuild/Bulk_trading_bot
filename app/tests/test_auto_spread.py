@@ -334,6 +334,7 @@ async def test_telegram_offers_tradfi_crypto_and_all(settings_file):  # noqa: F8
 
 async def test_switching_kind_keeps_auto_spread(settings_file):  # noqa: F811
     h = wired(settings_file)
+    h.c.write_setting = menu.write_setting
     await h.c.press("setauto:tradfi")
     await h.c.press("setauto:all")
     again = load_config(str(settings_file), require_credentials=False)
@@ -343,9 +344,19 @@ async def test_switching_kind_keeps_auto_spread(settings_file):  # noqa: F811
 
 async def test_the_settings_have_an_auto_spread_section(settings_file):  # noqa: F811
     h = Live(settings_file)
-    section = await h.c.press("cfg:auto")
+    h.c.write_setting = menu.write_setting
+    await h.c.press("setauto:tradfi")
+    section = await h.c.press("cfg:size")
     assert "Size per cycle $: 100" in all_labels(section)
     assert "Leverage: 10" in all_labels(section)
+
+
+async def test_auto_spreads_settings_are_not_shown_in_a_maker_mode(settings_file):  # noqa: F811
+    h = Live(settings_file)
+    labels = all_labels(await h.c.press("cfg:size"))
+    assert not any(label.startswith(("Size per cycle", "Leverage")) for label in labels)
+    home = all_labels(await h.c.press("cfg:"))
+    assert "💧 Spread & slippage" not in home and "🔀 Tickers" not in home
 
 
 def test_the_modes_are_the_same_in_both_menus():

@@ -2375,12 +2375,17 @@ def _market_settings(config: Config, config_path: str) -> None:
 
 
 def _settings_screen(config: Config, config_path: str) -> None:
-    """Everything Telegram's Settings button changes."""
-    sections = list(tg_settings.SECTIONS.items())
+    """Everything Telegram's Settings button changes, in the same sections.
+
+    Only the sections and settings the current mode uses, as in Telegram.
+    """
     while True:
-        lines = ["1. Markets and sizes"]
-        lines += [f"{i}. {_plain(title)}" for i, (_, (title, _s)) in enumerate(sections, start=2)]
+        sections = tg_settings.visible(config.mode)
+        lines = ["1. Per-market sizes"]
+        lines += [f"{i}. {_plain(title)}" for i, (_k, title, _s) in enumerate(sections, start=2)]
         print("\n" + _box("SETTINGS", [*lines, "0. Back"]))
+        for line in tg_settings.summary(config):
+            print(f"  {line}")
         print("  saved to settings.yaml, used from the next Start")
         answer = _ask("\n  > ")
         if answer in ("", "0"):
@@ -2388,7 +2393,7 @@ def _settings_screen(config: Config, config_path: str) -> None:
         if answer == "1":
             _market_settings(config, config_path)
         elif answer.isdigit() and 2 <= int(answer) <= len(sections) + 1:
-            title, settings = sections[int(answer) - 2][1]
+            _key, title, settings = sections[int(answer) - 2]
             _settings_list(config, config_path, _plain(title), settings)
         else:
             print("  not one of the choices")

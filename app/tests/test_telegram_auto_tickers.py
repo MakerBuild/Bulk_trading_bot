@@ -54,8 +54,10 @@ def labels(reply):
 
 async def test_settings_and_the_auto_spread_screen_lead_to_it(settings_file):
     h = Live(settings_file, files=files())
-    assert "🔀 Auto-spread tickers" in labels(await h.c.press("cfg:"))
     assert "🔀 Tickers" in labels(await h.c.press("setmode:auto-spread"))
+    h.c.write_setting = menu.write_setting
+    await h.c.press("setauto:tradfi")
+    assert "🔀 Tickers" in labels(await h.c.press("cfg:"))
 
     home = await h.c.press("tick:")
     assert {"TradFi: 15 on", "Crypto: 23 on"} <= labels(home)

@@ -62,11 +62,12 @@ def test_the_keyboard_has_settings():
 async def test_settings_opens_on_every_section(settings_file):
     h = Live(settings_file)
     home = await h.say("⚙️ Settings")
-    assert "Mode: multi" in home.text and "BTC-USD $100" in home.text
+    assert "Mode: <b>multi</b>" in home.text and "BTC-USD $100" in home.text
     labels = all_labels(home)
-    assert "📈 Markets and sizes" in labels and "🎛 Mode" in labels
-    for title, _ in tg_settings.SECTIONS.values():
+    assert "📈 Per-market sizes" in labels and "🎛 Mode" in labels
+    for _key, title, _settings in tg_settings.visible("multi"):
         assert title in labels
+    assert "Fee budget $3" in home.text and "Groups " in home.text
     for row in home.buttons:
         for _, data in row:
             assert len(data.encode()) <= 64

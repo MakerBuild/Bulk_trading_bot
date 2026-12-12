@@ -11,6 +11,8 @@ import types
 
 import pytest
 
+from bulkdn import menu
+
 from bulkdn import cli
 from bulkdn.config import Config, ConfigError, LegConfig, RiskConfig, load_config
 from bulkdn.pairing import Group, Pairing
@@ -50,7 +52,10 @@ def test_anything_but_one_or_two_is_refused(tmp_path, value, says):
 
 
 async def test_telegram_shows_it_in_the_auto_spread_section(settings_file):  # noqa: F811
-    section = await Live(settings_file).c.press("cfg:auto")
+    h = Live(settings_file)
+    h.c.write_setting = menu.write_setting
+    await h.c.press("setauto:tradfi")
+    section = await h.c.press("cfg:size")
     assert "Markets per cycle: 1" in all_labels(section)
 
 
@@ -284,5 +289,8 @@ async def test_no_group_is_stacked_when(tmp_path, kwargs):
 
 
 async def test_telegram_offers_the_stacking_limit(settings_file):  # noqa: F811
-    section = await Live(settings_file).c.press("cfg:auto")
+    h = Live(settings_file)
+    h.c.write_setting = menu.write_setting
+    await h.c.press("setauto:tradfi")
+    section = await h.c.press("cfg:pool")
     assert "Stack up to MMR: 0" in all_labels(section)

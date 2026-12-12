@@ -215,14 +215,14 @@ auto_spread:
 
 The same lists can be switched from the terminal menu (**Configuration →
 Markets & Accounts → Auto-spread tickers**) and from Telegram (**⚙️ Settings →
-🔀 Auto-spread tickers**). A ticker switched off there stays in the file as a
+🔀 Tickers**, shown in auto-spread mode). A ticker switched off there stays in the file as a
 comment (`#   - SPACEX`).
 
 **Close all** and **Status** cover every market an account has a position or an
 order in, so auto-spread's markets are closed with the rest.
 
-**Pairs** (`auto_spread.markets_per_cycle: 2`, or ⚙️ Settings → 🔀 Auto-spread →
-Markets per cycle): every group trades two markets at once -- the opener long the
+**Pairs** (`auto_spread.markets_per_cycle: 2`, or ⚙️ Settings → 📏 Size & leverage
+→ Markets per cycle): every group trades two markets at once -- the opener long the
 one auto-spread ranks first and short the one it ranks second, the sub hedging
 each as usual, both opened in IOC slices. Each account then holds two opposite
 positions, which offset a move of the whole market, and each market's size is
@@ -230,8 +230,8 @@ worked out against half of each account's margin. A pair opens only while two
 markets pass the spread and depth rules; its accounts go back to the pool once
 both legs have closed.
 
-**Stacking** (`auto_spread.max_mmr`, or ⚙️ Settings → 🔀 Auto-spread → Stack up
-to MMR): with every account already in a group, another group opens on the same
+**Stacking** (`auto_spread.max_mmr`, or ⚙️ Settings → 👥 Groups & stacking →
+Stack up to MMR): with every account already in a group, another group opens on the same
 accounts -- on markets none of their groups trades -- as long as each account's
 margin used, plus the new group's full margin at its leverage, stays within
 that share of its equity, e.g. `0.6`. One opens at a time, each once the one
@@ -362,7 +362,12 @@ apply from the next Run. A switched-off account is listed in
 `excluded_accounts:`. It is never drawn into a new cycle, but Close all still
 closes it.
 
-**⚙️ Settings** covers the rest of what used to be edited by hand. You can switch
+**⚙️ Settings** covers the rest of what used to be edited by hand. Its first
+screen shows the numbers that matter for the current mode -- spread and
+slippage limits, size and leverage, stacking, fee budget, one-sided limit --
+and its sections are 💧 Spread & slippage, 📏 Size & leverage, 🔀 Tickers,
+👥 Groups & stacking, 🎯 Run targets, 🛡 Risk & pauses and 📈 Per-market sizes;
+a section or setting the mode does not use is not shown. You can switch
 markets on or off and add new ones; set each market's size, max order and
 leverage; and change run targets, groups, risk limits, the delta-neutral taking
 settings, auto-spread's size and leverage, and the pause on big moves. Tap a setting, then send the new value as a

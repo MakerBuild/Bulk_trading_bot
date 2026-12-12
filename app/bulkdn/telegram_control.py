@@ -794,7 +794,7 @@ class Controller:
             f"{note}<b>Auto-spread</b>: which markets may it pick from?\n{lines}\n"
             f"Each new cycle goes to the one with the narrowest spread at that moment, "
             f"and none opens while every spread is wider than {spread} bps "
-            "(⚙️ Settings → ⚡ Delta-neutral). Taker orders, a master + its own sub, as in "
+            "(⚙️ Settings → 💧 Spread & slippage). Taker orders, a master + its own sub, as in "
             "delta-neutral." + self._later(),
             buttons,
         )
@@ -945,21 +945,27 @@ class Controller:
             for leg in on
         ) or "none switched on"
         if self.config.mode == "auto-spread":
-            markets = (f"{self._markets_line()} -- a market listed here trades its own "
-                       "size; any other the 🔀 Auto-spread size")
-        rows: Buttons = [
-            [("📈 Markets and sizes", "cfg:markets")],
-            [("🎛 Mode", "cfg:mode"), ("👥 Accounts", "cfg:accounts")],
-            [("🔀 Auto-spread tickers", "tick:")],
-        ]
-        names = list(tg_settings.SECTIONS)
-        for start in range(0, len(names), 2):
-            rows.append([
-                (tg_settings.SECTIONS[name][0], f"cfg:{name}") for name in names[start:start + 2]
-            ])
+            markets = (f"{self._markets_line()} -- one listed under 📈 Per-market sizes "
+                       "trades its own size; any other the 📏 Size & leverage size")
+        auto = self.config.mode == "auto-spread"
+        # The sections this mode uses, then the tickers where auto-spread
+        # picks from them, then the per-market sizes: in auto-spread they
+        # only override, in the other modes they are the sizes.
+        buttons = [(title, f"cfg:{key}") for key, title, _ in tg_settings.visible(self.config.mode)]
+        if auto:
+            buttons.insert(2, ("🔀 Tickers", "tick:"))
+        markets_button = ("📈 Per-market sizes", "cfg:markets")
+        rows: Buttons = [[("🎛 Mode", "cfg:mode"), ("👥 Accounts", "cfg:accounts")]]
+        if not auto:
+            rows.append([markets_button])
+        rows += [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if auto:
+            rows.append([markets_button])
+        numbers = "\n".join(html.escape(line) for line in tg_settings.summary(self.config))
         return Reply(
             f"{note}<b>⚙️ Settings</b> -- saved to settings.yaml, used from the next Run\n"
-            f"Mode: {html.escape(self._mode_line())}\n"
+            f"Mode: <b>{html.escape(self._mode_line())}</b>\n"
+            f"{numbers}\n"
             f"Markets: {html.escape(markets)}" + self._later(),
             rows,
         )
@@ -968,6 +974,8 @@ class Controller:
         title, settings = tg_settings.SECTIONS[name]
         lines, buttons = [], []
         for setting in settings:
+            if not tg_settings.shows(setting, self.config.mode):
+                continue
             value = tg_settings.shown(setting.read(self.config))
             lines.append(f"<b>{html.escape(setting.label)}</b>: {html.escape(value)} -- "
                          f"{html.escape(setting.help)}")
@@ -991,7 +999,7 @@ class Controller:
         rows.append([("➕ Add market", "madd:"), ("⬅️ Settings", "cfg:")])
         on = sum(1 for leg in self.config.markets if leg.enabled)
         return Reply(
-            f"{note}<b>📈 Markets</b>: {on} of {len(self.config.markets)} switched on. "
+            f"{note}<b>📈 Per-market sizes</b>: {on} of {len(self.config.markets)} switched on. "
             "Every market switched on trades at the same time.\n"
             "Tap one for its size, leverage and order settings." + self._later(),
             rows,

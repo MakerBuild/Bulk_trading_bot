@@ -71,15 +71,21 @@ def test_every_telegram_section_is_in_the_settings_screen(path, monkeypatch, cap
     answers(monkeypatch, "0")
     menu._settings_screen(loaded(path), str(path))
     screen = capsys.readouterr().out
-    assert "1. Markets and sizes" in screen
-    for number, (title, _) in enumerate(tg_settings.SECTIONS.values(), start=2):
+    assert "1. Per-market sizes" in screen
+    for number, (_key, title, _s) in enumerate(tg_settings.visible("multi"), start=2):
         assert f"{number}. {menu._plain(title)}" in screen
+    assert "Spread & slippage" not in screen, "a taking setting in a maker mode"
+    assert "Fee budget $3" in screen
+
+
+def section_number(key, mode="multi"):
+    return str([k for k, _t, _s in tg_settings.visible(mode)].index(key) + 2)
 
 
 def test_a_value_is_typed_and_saved(path, monkeypatch, capsys):
     config = loaded(path)
-    # 2 = the first section (run targets), 1 = cycles.
-    answers(monkeypatch, "2", "1", "3", "0", "0")
+    # Run targets, then 3 = cycles (after fee budget and volume).
+    answers(monkeypatch, section_number("targets"), "3", "3", "0", "0")
     menu._settings_screen(config, str(path))
     assert loaded(path).target.cycles == 3
     assert config.target.cycles == 3, "the screen kept showing the old value"
@@ -88,8 +94,7 @@ def test_a_value_is_typed_and_saved(path, monkeypatch, capsys):
 
 def test_a_value_the_bot_would_refuse_leaves_the_file_alone(path, monkeypatch, capsys):
     before = path.read_text(encoding="utf-8")
-    groups = list(tg_settings.SECTIONS).index("pool") + 2
-    answers(monkeypatch, str(groups), "1", "0", "0", "0")
+    answers(monkeypatch, section_number("pool"), "1", "0", "0", "0")
     menu._settings_screen(loaded(path), str(path))
     assert path.read_text(encoding="utf-8") == before
     assert "max_groups must be at least 1" in capsys.readouterr().out
@@ -97,7 +102,7 @@ def test_a_value_the_bot_would_refuse_leaves_the_file_alone(path, monkeypatch, c
 
 def test_nonsense_and_enter_change_nothing(path, monkeypatch, capsys):
     before = path.read_text(encoding="utf-8")
-    answers(monkeypatch, "2", "1", "lots", "1", "", "0", "0")
+    answers(monkeypatch, section_number("targets"), "3", "lots", "3", "", "0", "0")
     menu._settings_screen(loaded(path), str(path))
     assert path.read_text(encoding="utf-8") == before
     assert "not a number" in capsys.readouterr().out
@@ -113,9 +118,10 @@ def test_one_markets_size_changes(path, monkeypatch):
 
 
 def test_auto_spreads_size_is_set_here(path, monkeypatch):
-    section = list(tg_settings.SECTIONS).index("auto") + 2
-    answers(monkeypatch, str(section), "1", "800-1200", "2", "5", "0", "0")
-    menu._settings_screen(loaded(path), str(path))
+    config = loaded(path)
+    config.mode = "auto-spread"
+    answers(monkeypatch, section_number("size", "auto-spread"), "1", "800-1200", "2", "5", "0", "0")
+    menu._settings_screen(config, str(path))
     auto = loaded(path).auto_spread
     assert (auto.notional_usd.low, auto.notional_usd.high, auto.leverage) == (800, 1200, 5)
 

@@ -33,23 +33,81 @@ class Setting:
     kind: str        # "number", "int" or "span"
     help: str
     read: Callable[[Any], Any]
+    # The modes it does anything in; None is every mode.
+    modes: tuple[str, ...] | None = None
 
 
 def _span(span, single):
     return span if span is not None else single
 
 
+# By what an operator looks for, not by the block of settings.yaml a value
+# lives in: the spread and slippage limits are `taking:`, but they are how
+# auto-spread trades too, and nobody looks for them under delta-neutral.
+# A setting that does nothing in the current mode is not shown (`modes`),
+# nor is a section left with none.
 SECTIONS: dict[str, tuple[str, list[Setting]]] = {
+    "spread": ("💧 Spread & slippage", [
+        Setting("spread", "taking", "max_spread_bps", "Max spread bps", "number",
+                "wait while the spread is wider than this",
+                lambda c: c.taking.max_spread_bps,
+                modes=('delta-neutral', 'auto-spread')),
+        Setting("slip", "taking", "max_slippage_bps", "Max slippage bps", "number",
+                "depth is counted only this far from the best price",
+                lambda c: c.taking.max_slippage_bps,
+                modes=('delta-neutral', 'auto-spread')),
+        Setting("depth", "taking", "depth_fraction", "Share of depth", "number",
+                "a slice takes at most this share of the thinner side, e.g. 0.5",
+                lambda c: c.taking.depth_fraction,
+                modes=('delta-neutral', 'auto-spread')),
+        Setting("pace", "taking", "slice_interval_s", "Pause between slices, s", "number",
+                "seconds between one hedged slice and the next",
+                lambda c: c.taking.slice_interval_s,
+                modes=('delta-neutral', 'auto-spread')),
+    ]),
+    "size": ("📏 Size & leverage", [
+        Setting("asize", "auto_spread", "notional_usd", "Size per cycle $", "span",
+                "dollars per cycle in a market auto-spread picks that is not in "
+                "📈 Per-market sizes; a range is drawn fresh each cycle",
+                lambda c: c.auto_spread.notional_usd,
+                modes=('auto-spread',)),
+        Setting("alev", "auto_spread", "leverage", "Leverage", "number",
+                "1-50 for those markets, capped by each market's own maximum",
+                lambda c: c.auto_spread.leverage,
+                modes=('auto-spread',)),
+        Setting("apair", "auto_spread", "markets_per_cycle", "Markets per cycle", "int",
+                "1 = one market; 2 = a pair: long one, short another, each sized "
+                "against half the margin",
+                lambda c: c.auto_spread.markets_per_cycle,
+                modes=('auto-spread',)),
+        Setting("margin", TOP, "max_margin_fraction", "Margin used, fraction", "number",
+                "share of each account's margin the sizes may use, e.g. 0.25",
+                lambda c: c.max_margin_fraction),
+    ]),
+    "pool": ("👥 Groups & stacking", [
+        Setting("groups", "pool", "max_groups", "Groups at once", "int",
+                "how many pairs trade at the same time",
+                lambda c: c.max_groups),
+        Setting("ammr", "auto_spread", "max_mmr", "Stack up to MMR", "number",
+                "open more groups on the same accounts while margin used / equity "
+                "stays within this, e.g. 0.6; 0 = one group at a time",
+                lambda c: c.auto_spread.max_mmr,
+                modes=('auto-spread',)),
+        Setting("hedgers", "pool", "max_takers", "Accounts per hedge", "int",
+                "how many accounts may share one hedge (delta-neutral always uses 1)",
+                lambda c: c.max_takers,
+                modes=('multi', 'single')),
+    ]),
     "targets": ("🎯 Run targets", [
-        Setting("cycles", "execution_target", "cycles", "Cycles", "int",
-                "stop after this many open/hold/close cycles; 0 = no limit",
-                lambda c: c.target.cycles),
-        Setting("volume", "execution_target", "volume_usd", "Volume target $", "number",
-                "stop once this much volume is done; 0 = no limit",
-                lambda c: c.target.volume_usd),
         Setting("burn", "execution_target", "burn_usd", "Fee budget $", "number",
                 "stop once this much has been spent on fees; 0 = no limit",
                 lambda c: c.target.burn_usd),
+        Setting("volume", "execution_target", "volume_usd", "Volume target $", "number",
+                "stop once this much volume is done; 0 = no limit",
+                lambda c: c.target.volume_usd),
+        Setting("cycles", "execution_target", "cycles", "Cycles", "int",
+                "stop after this many open/hold/close cycles; 0 = no limit",
+                lambda c: c.target.cycles),
         Setting("hold", TOP, "hold_minutes", "Hold, minutes", "span",
                 "how long each cycle holds before closing; a range like 0.5-1.5",
                 lambda c: c.hold_minutes),
@@ -57,15 +115,7 @@ SECTIONS: dict[str, tuple[str, list[Setting]]] = {
                 "an open or close taking longer than this is called stuck",
                 lambda c: c.max_phase_minutes),
     ]),
-    "pool": ("👥 Groups", [
-        Setting("groups", "pool", "max_groups", "Groups at once", "int",
-                "how many pairs trade at the same time",
-                lambda c: c.max_groups),
-        Setting("hedgers", "pool", "max_takers", "Accounts per hedge", "int",
-                "how many accounts may share one hedge (delta-neutral always uses 1)",
-                lambda c: c.max_takers),
-    ]),
-    "risk": ("🛡 Risk", [
+    "risk": ("🛡 Risk & pauses", [
         Setting("exposure", "risk", "max_net_exposure_usd", "Max one-sided $", "number",
                 "one-sided exposure allowed before the kill switch; keep it at least "
                 "twice the largest order",
@@ -79,42 +129,6 @@ SECTIONS: dict[str, tuple[str, list[Setting]]] = {
         Setting("impact", "risk", "max_hedge_impact_bps", "Max hedge slippage bps", "number",
                 "refuse a hedge that would slip more than this; 0 = no limit",
                 lambda c: c.risk.max_hedge_impact_bps),
-        Setting("margin", TOP, "max_margin_fraction", "Margin used, fraction", "number",
-                "share of each account's margin the sizes may use, e.g. 0.25",
-                lambda c: c.max_margin_fraction),
-    ]),
-    "taking": ("⚡ Delta-neutral", [
-        Setting("slip", "taking", "max_slippage_bps", "Max slippage bps", "number",
-                "depth is counted only this far from the best price",
-                lambda c: c.taking.max_slippage_bps),
-        Setting("spread", "taking", "max_spread_bps", "Max spread bps", "number",
-                "wait while the spread is wider than this",
-                lambda c: c.taking.max_spread_bps),
-        Setting("depth", "taking", "depth_fraction", "Share of depth", "number",
-                "a slice takes at most this share of the thinner side, e.g. 0.5",
-                lambda c: c.taking.depth_fraction),
-        Setting("pace", "taking", "slice_interval_s", "Pause between slices, s", "number",
-                "seconds between one hedged slice and the next",
-                lambda c: c.taking.slice_interval_s),
-    ]),
-    "auto": ("🔀 Auto-spread", [
-        Setting("asize", "auto_spread", "notional_usd", "Size per cycle $", "span",
-                "dollars per cycle in a market auto-spread picks that is not in "
-                "📈 Markets; a range is drawn fresh each cycle",
-                lambda c: c.auto_spread.notional_usd),
-        Setting("alev", "auto_spread", "leverage", "Leverage", "number",
-                "1-50 for those markets, capped by each market's own maximum",
-                lambda c: c.auto_spread.leverage),
-        Setting("apair", "auto_spread", "markets_per_cycle", "Markets per cycle", "int",
-                "1 = one market; 2 = a pair: long one, short another, each sized "
-                "against half the margin",
-                lambda c: c.auto_spread.markets_per_cycle),
-        Setting("ammr", "auto_spread", "max_mmr", "Stack up to MMR", "number",
-                "open more groups on the same accounts while margin used / equity "
-                "stays within this, e.g. 0.6; 0 = one group at a time",
-                lambda c: c.auto_spread.max_mmr),
-    ]),
-    "pause": ("⏸ Pause on big moves", [
         Setting("move", "pause", "max_move_bps", "Pause on move, bps", "number",
                 "pause opening when the price moved this much; 0 = off",
                 lambda c: c.pause.max_move_bps),
@@ -126,6 +140,22 @@ SECTIONS: dict[str, tuple[str, list[Setting]]] = {
                 lambda c: c.pause.calm_minutes),
     ]),
 }
+
+
+def shows(setting: Setting, mode: str) -> bool:
+    """Whether `setting` does anything in `mode`."""
+    return setting.modes is None or mode in setting.modes
+
+
+def visible(mode: str) -> list[tuple[str, str, list[Setting]]]:
+    """(key, title, settings) of each section `mode` uses, in order."""
+    out = []
+    for key, (title, settings) in SECTIONS.items():
+        shown_here = [s for s in settings if shows(s, mode)]
+        if shown_here:
+            out.append((key, title, shown_here))
+    return out
+
 
 MARKET_SETTINGS: list[Setting] = [
     Setting("notional", MARKET, "notional_usd", "Size per cycle $", "span",
@@ -225,3 +255,56 @@ def example(setting: Setting) -> str:
     if setting.kind == "int":
         return "a whole number"
     return "a number"
+
+
+# -- the summary on the Settings screen -------------------------------------
+
+
+def _value(setting_id: str, config: Any) -> str:
+    return shown(BY_ID[setting_id].read(config))
+
+
+def _limit(setting_id: str, config: Any, unit: str = "$") -> str:
+    """A budget or target, with 0 said as what it means."""
+    value = BY_ID[setting_id].read(config)
+    if not value:
+        return "no limit"
+    return f"{unit}{shown(value)}"
+
+
+def summary(config: Any) -> list[str]:
+    """The numbers an operator looks for, without opening a section.
+
+    Only what the current mode uses: a spread limit means nothing to a maker
+    mode, and a stacking limit nothing outside auto-spread.
+    """
+    mode = config.mode
+    lines = []
+    if mode in ("delta-neutral", "auto-spread"):
+        depth = BY_ID["depth"].read(config)
+        lines.append(
+            f"Spread ≤ {_value('spread', config)} bps · Slippage ≤ {_value('slip', config)} bps"
+            f" · Depth {render(depth * 100)}%"
+        )
+    groups = f"Groups {_value('groups', config)}"
+    if mode == "auto-spread":
+        pairs = "pairs" if BY_ID["apair"].read(config) >= 2 else "one market a cycle"
+        mmr = BY_ID["ammr"].read(config)
+        stack = f"stack to MMR {shown(mmr)}" if mmr else "no stacking"
+        lines.append(
+            f"Size ${_value('asize', config)} at {_value('alev', config)}x · {pairs}"
+            f" · {stack} · {groups}"
+        )
+    else:
+        lines.append(f"{groups} · Margin used {_value('margin', config)}")
+    lines.append(
+        f"Fee budget {_limit('burn', config)} · Volume {_limit('volume', config)}"
+        f" · Hold {_value('hold', config)} min"
+    )
+    move = BY_ID["move"].read(config)
+    pause = f"pause on a {shown(move)} bps move" if move else "no pause on moves"
+    lines.append(
+        f"Max one-sided ${_value('exposure', config)} · Max position ${_value('position', config)}"
+        f" · {pause}"
+    )
+    return lines
