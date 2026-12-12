@@ -25,7 +25,10 @@ hedge's. So every slice is planned against the book first, on BOTH sides:
 
 Nothing is sent while the previous slice is still being hedged, or while its
 fill has not reached the position book yet, so exposure never stacks: at any
-moment the group is off neutral by at most one slice.
+moment the group is off neutral by at most one slice. And a slice is never
+more than `SLICE_SHARE_OF_EXPOSURE` of `risk.max_net_exposure_usd`, so the
+moment between a slice filling and its hedge landing does not read as a
+broken hedge and halt the run.
 
 The executor stands where the `Chaser` stands for the other modes, with the
 same three calls `Strategy._drive_leg` makes -- `step`, `remaining_size` and
@@ -56,6 +59,12 @@ log = logging.getLogger(__name__)
 
 # How often an unchanged reason for waiting is written to the log again.
 SAY_AGAIN_S = 30.0
+# The largest slice, as a share of `risk.max_net_exposure_usd`. A filled
+# slice is one-sided until its hedge lands, and the risk check may read the
+# book in that moment: a slice at the limit would trip the halt. The rest
+# covers the mark the check prices at drifting from the touch the slice was
+# sized at, and the last slice taking a remainder under one minimum order.
+SLICE_SHARE_OF_EXPOSURE = 0.8
 # How long to wait for the fill of a slice the exchange answered without
 # saying it filled. `cancelledIOC` may still carry a partial fill, so not at
 # all would size the next slice off a position about to change; the full
@@ -256,6 +265,7 @@ class TakerExecutor:
         params: dict[str, ChaseParams],
         settings: TakerConfig,
         price_stale_timeout_s: float = 15.0,
+        max_net_exposure_usd: float | None = None,
     ):
         self.sessions = sessions
         self.feed = feed
@@ -265,6 +275,8 @@ class TakerExecutor:
         self.params = params
         self.settings = settings
         self.price_stale_timeout_s = price_stale_timeout_s
+        # `risk.max_net_exposure_usd`; None leaves slices uncapped by it.
+        self.max_net_exposure_usd = max_net_exposure_usd
         # Set by the strategy that owns this executor; see `attach`.
         self._is_neutral = lambda roles: True
         self._waiting_on_a_read = lambda roles: False
@@ -349,6 +361,17 @@ class TakerExecutor:
             cap = params.max_order_size
         if roles.max_order_size is not None:
             cap = roles.max_order_size
+        if self.max_net_exposure_usd is not None:
+            price = max(quote.best_bid, quote.best_ask)
+            exposure_cap = self.max_net_exposure_usd * SLICE_SHARE_OF_EXPOSURE / price
+            if exposure_cap < min_order_size(spec, touch):
+                return self._wait(
+                    key, symbol,
+                    f"risk.max_net_exposure_usd ${self.max_net_exposure_usd:g} is too "
+                    f"small for one minimum order of {symbol}: a slice is at most "
+                    f"{SLICE_SHARE_OF_EXPOSURE:.0%} of it",
+                )
+            cap = min(cap, exposure_cap)
         plan = plan_slice(
             opener_buys=roles.maker_is_buy, bids=bids, asks=asks, spec=spec,
             remaining=remaining, cap=cap, settings=self.settings,

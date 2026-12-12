@@ -137,7 +137,11 @@ takes from and the side the hedge will take from a moment later.
   slice is at most `taking.depth_fraction` of the **thinner** side;
 - the IOC's limit price is the deepest level the slice needs, never past the
   band -- if the book moved, it fills less, never worse;
-- the next slice waits until the last one is filled **and** hedged.
+- the next slice waits until the last one is filled **and** hedged;
+- a slice is at most 80% of `risk.max_net_exposure_usd`: filled, it is
+  one-sided until its hedge lands, and a slice over the limit read in that
+  moment halted the run as a broken hedge. A limit well under the size makes
+  for more, smaller slices -- so keep it above the size of one leg.
 
 Every slice is logged with the spread, the depth on both sides and the
 expected give-up. The slice is also capped by the market's

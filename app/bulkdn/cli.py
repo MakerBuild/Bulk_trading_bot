@@ -885,6 +885,7 @@ class Runtime:
                 params=build_chase_params(self.config),
                 settings=self.config.taking,
                 price_stale_timeout_s=self.config.risk.price_stale_timeout_s,
+                max_net_exposure_usd=self.config.risk.max_net_exposure_usd,
             )
         else:
             chaser = Chaser(

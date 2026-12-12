@@ -204,7 +204,7 @@ class FakeFeed:
         return 100_000.25
 
 
-def build(feed=None, neutral=True):
+def build(feed=None, neutral=True, max_net_exposure_usd=None):
     book = PositionBook(overlay_ttl_ms=5000)
     master, sub = FakeSession("m1", MASTER), FakeSession("m1s1", SUB)
     executor = TakerExecutor(
@@ -213,6 +213,7 @@ def build(feed=None, neutral=True):
         book=book,
         params={BTC: ChaseParams(offset_bps=0, max_distance_bps=5, max_order_size=1.0)},
         settings=TakerConfig(slice_interval_s=0.0, fill_wait_s=60.0),
+        max_net_exposure_usd=max_net_exposure_usd,
     )
     state = {"neutral": neutral, "unread": []}
     executor.attach(
@@ -229,6 +230,30 @@ async def test_a_slice_goes_out_as_an_ioc_sized_to_the_book():
     outcome = await executor.step(OPEN, leg)
     assert outcome.action == "placed"
     assert master.taken == [(BTC, True, 100_001.0, pytest.approx(0.25), False)]
+
+
+async def test_a_slice_stays_under_the_one_sided_limit():
+    # The book takes 0.25 BTC ($25,000) at once. Filled, that sits unhedged
+    # until the sub's order lands, and a $10,000 limit read in that moment
+    # halted the run: so a slice is at most 80% of it.
+    executor, _book, master, _ = build(max_net_exposure_usd=10_000)
+    leg = LegState(symbol=BTC, target_size=1.0)
+    await executor.step(OPEN, leg)
+    size = master.taken[0][3]
+    assert size * 100_001.0 <= 8_000 and size == pytest.approx(0.079)
+
+
+async def test_a_limit_above_the_book_leaves_the_slice_to_the_book():
+    executor, _book, master, _ = build(max_net_exposure_usd=1_000_000)
+    await executor.step(OPEN, LegState(symbol=BTC, target_size=1.0))
+    assert master.taken[0][3] == pytest.approx(0.25)
+
+
+async def test_a_limit_under_one_minimum_order_waits_and_says_why():
+    executor, _book, master, _ = build(max_net_exposure_usd=10)
+    outcome = await executor.step(OPEN, LegState(symbol=BTC, target_size=1.0))
+    assert outcome.action == "waiting" and master.taken == []
+    assert "max_net_exposure_usd" in outcome.detail
 
 
 async def test_nothing_more_goes_out_until_the_fill_lands():
