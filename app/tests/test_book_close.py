@@ -211,7 +211,9 @@ async def test_nothing_open_is_done_at_once():
 
 class BookHarness(Harness):
     async def flatten(self, config, dry_run, **kwargs):
-        self.closes.append((dry_run, kwargs.get("by_book", False)))
+        mode = "book" if kwargs.get("by_book") else "limit" if kwargs.get("limit") else "market"
+        self.closes.append((dry_run, mode))
+        self.timeouts = getattr(self, "timeouts", []) + [kwargs.get("timeout_s")]
         return 0
 
 
@@ -221,7 +223,7 @@ async def test_telegram_offers_both_closes_and_by_book_closes_by_book():
     assert button(ask, "✅ At market").startswith("close:")
     await h.c.press(button(ask, "📖 By book"))
     await h.settle()
-    assert h.closes == [(False, True)]
+    assert h.closes == [(False, "book")]
     assert "expired" in (await h.c.press(button(ask, "✅ At market"))).text
 
 
@@ -230,10 +232,22 @@ async def test_telegram_at_market_is_unchanged():
     ask = await h.say("🛑 Close all")
     await h.c.press(button(ask, "✅ At market"))
     await h.settle()
-    assert h.closes == [(False, False)]
+    assert h.closes == [(False, "market")]
+
+
+async def test_telegram_limit_closes_with_resting_orders():
+    from bulkdn import telegram_control
+    h = BookHarness()
+    ask = await h.say("🛑 Close all")
+    await h.c.press(button(ask, "⏳ Limit"))
+    await h.settle()
+    assert h.closes == [(False, "limit")]
+    assert h.timeouts == [telegram_control.LIMIT_CLOSE_TIMEOUT_S]
+    assert "expired" in (await h.c.press(button(ask, "📖 By book"))).text
 
 
 def test_the_timeouts_agree():
     from bulkdn import menu, telegram_control
     assert menu.BOOK_CLOSE_TIMEOUT_S == telegram_control.BOOK_CLOSE_TIMEOUT_S
+    assert menu.LIMIT_CLOSE_TIMEOUT_S == telegram_control.LIMIT_CLOSE_TIMEOUT_S
     assert inspect.iscoroutinefunction(flatten_by_book)

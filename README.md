@@ -303,7 +303,8 @@ run.bat check
 
 If something goes wrong mid-run, **Close All Positions** cancels every order and
 closes every account's positions, reduce-only: at market, with resting limit
-orders, or **by book** (`flatten --by-book`, Telegram **📖 By book**). By book
+orders (`flatten --limit`, Telegram **⏳ Limit**), or **by book** (`flatten
+--by-book`, Telegram **📖 By book**). By book
 closes the way a delta-neutral group exits: each market's longs are paired
 with its shorts across accounts and closed in IOC slices -- none while the
 spread is wider than `taking.max_spread_bps`, each within
