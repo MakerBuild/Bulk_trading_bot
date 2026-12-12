@@ -58,7 +58,7 @@ async def test_settings_and_the_auto_spread_screen_lead_to_it(settings_file):
     assert "🔀 Tickers" in labels(await h.c.press("setmode:auto-spread"))
 
     home = await h.c.press("tick:")
-    assert {"TradFi: 9 on", "Crypto: 23 on"} <= labels(home)
+    assert {"TradFi: 15 on", "Crypto: 23 on"} <= labels(home)
 
 
 async def test_a_ticker_is_switched_off_and_on_again(settings_file):
@@ -112,7 +112,7 @@ async def test_the_last_one_on_stays_on(tmp_path):
 async def test_a_ticker_no_longer_offered_redraws_the_list(settings_file):
     h = Live(settings_file, files=files())
     before = h.text
-    reply = await h.c.press("tickt:tradfi.AAPL")
+    reply = await h.c.press("tickt:tradfi.AMD")
     assert "out of date" in reply.text and h.text == before
 
 

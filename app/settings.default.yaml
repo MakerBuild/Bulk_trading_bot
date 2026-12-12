@@ -77,12 +77,18 @@ auto_spread:
   # margin used / equity stays within this (e.g. 0.6). 0 = one at a time.
   max_mmr: 0
   tradfi:
+    - AAPL
+    - ANT
     - CRCL
+    - META
     - MSTR
     - MU
+    - NET
     - NVDA
+    - QQQ
     - SKHYNIX
     - SNDK
+    - SOXL
     - SPACEX
     - TSLA
     - US500

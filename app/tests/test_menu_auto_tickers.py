@@ -107,9 +107,12 @@ def test_a_one_line_block_is_refused_and_left_alone(tmp_path):
 
 def test_switching_one_off_from_the_screen(path, monkeypatch, capsys):
     config = loaded(path)
-    # 3 = Auto-spread tickers, 1 = TradFi; the list is CRCL MSTR MU NVDA
-    # SKHYNIX SNDK SPACEX TSLA US500 (the shipped list and the listed ones).
-    universe = sorted({"CRCL", "MSTR", "MU", "NVDA", "SKHYNIX", "SNDK", "SPACEX", "TSLA", "US500"})
+    # 3 = Auto-spread tickers, 1 = TradFi; the list is the shipped one and
+    # the listed ones.
+    universe = sorted({
+        "AAPL", "ANT", "CRCL", "META", "MSTR", "MU", "NET", "NVDA", "QQQ",
+        "SKHYNIX", "SNDK", "SOXL", "SPACEX", "TSLA", "US500",
+    })
     spacex = str(universe.index("SPACEX") + 1)
     answers(monkeypatch, "3", "1", spacex, "0", "0", "0")
     menu._markets(config, str(path))
@@ -137,9 +140,9 @@ def test_with_no_list_every_listed_one_shows_on_and_one_off_writes_the_rest(
 
 def test_all_on_add_and_back_to_no_list(path, monkeypatch):
     config = loaded(path)
-    answers(monkeypatch, "n", "aapl-usd", "0")
+    answers(monkeypatch, "n", "amd-usd", "0")
     menu._ticker_list_screen(config, str(path), "tradfi")
-    assert "AAPL" in loaded(path).auto_spread.tradfi
+    assert "AMD" in loaded(path).auto_spread.tradfi
 
     answers(monkeypatch, "x", "0")
     menu._ticker_list_screen(config, str(path), "tradfi")
@@ -175,4 +178,4 @@ def test_without_the_exchange_the_shipped_list_is_offered(tmp_path, monkeypatch,
 def test_the_markets_screen_says_what_the_lists_are(path, monkeypatch, capsys):
     answers(monkeypatch, "0")
     menu._markets(loaded(path), str(path))
-    assert "TradFi 9 ticker(s), Crypto 23 ticker(s)" in capsys.readouterr().out
+    assert "TradFi 15 ticker(s), Crypto 23 ticker(s)" in capsys.readouterr().out

@@ -188,6 +188,12 @@ whole list to trade every market of that kind the exchange lists, new ones
 included. A ticker the exchange does not list is named in the log and skipped.
 Size and leverage for one ticker go under `markets:`, as for any market.
 
+Which markets are stocks follows app.bulk.trade's TradFi tab: AAPL, ANT, CRCL,
+META, MSTR, MU, NET, NVDA, QQQ, SKHYNIX, SNDK, SOXL, SPACEX, TSLA, US500. VAR,
+which the app files under pre-launch, is picked in no mode. A `tradfi:` list
+written before a stock was listed leaves that stock out until it is switched
+on: it shows as off (⬜) under TradFi tickers.
+
 ```yaml
 mode: auto-spread
 auto_spread:

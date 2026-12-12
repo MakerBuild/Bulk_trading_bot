@@ -77,9 +77,30 @@ def test_delta_neutral_still_takes_and_multi_does_not():
 
 @pytest.mark.parametrize("symbol, kind", [
     ("NVDA-USD", "tradfi"), ("US500-USD", "tradfi"), ("BTC-USD", "crypto"), ("PAXG-USD", "crypto"),
+    # Listed after the first build, and filed as stocks by app.bulk.trade.
+    ("AAPL-USD", "tradfi"), ("META-USD", "tradfi"), ("QQQ-USD", "tradfi"),
+    ("SOXL-USD", "tradfi"), ("NET-USD", "tradfi"), ("ANT-USD", "tradfi"),
+    ("HYPE-USD", "crypto"), ("VAR-USD", "pre-launch"),
 ])
 def test_asset_class(symbol, kind):
     assert autospread.asset_class(symbol) == kind
+
+
+@pytest.mark.parametrize("markets", ["tradfi", "crypto", "all"])
+def test_a_pre_launch_market_is_picked_in_no_mode(markets):
+    settings = AutoSpreadConfig(markets=markets)
+    assert not autospread.wanted("VAR-USD", settings)
+    listed = {"VAR-USD": {"symbol": "VAR-USD", "status": "TRADING", "maxLeverage": 3}}
+    for kind in ("tradfi", "crypto"):
+        assert "VAR" not in autospread.ticker_universe(listed, settings, kind)
+
+
+def test_a_stock_written_under_crypto_still_counts_as_a_stock():
+    # Listed before this build knew them, they were offered under Crypto and
+    # may have been switched on there.
+    settings = AutoSpreadConfig(markets="tradfi", crypto=("QQQ", "HYPE"))
+    assert autospread.wanted("QQQ-USD", settings)
+    assert not autospread.wanted("QQQ-USD", AutoSpreadConfig(markets="crypto", crypto=("QQQ",)))
 
 
 def test_a_stock_the_list_does_not_know_can_be_named():

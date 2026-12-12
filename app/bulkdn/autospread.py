@@ -14,10 +14,12 @@ is, no group opens until one comes back inside it. Groups already trading
 finish where they started.
 
 The exchange does not say which of its markets are stocks, so the split is a
-list kept here (`TRADFI_BASES`). `auto_spread.tradfi` and `auto_spread.crypto`,
-when written, narrow each kind to the tickers they name -- one commented out
-is not traded -- and a ticker in `tradfi` counts as a stock, for one listed
-after this build.
+list kept here (`TRADFI_BASES`), the same one app.bulk.trade sorts its market
+list by. `auto_spread.tradfi` and `auto_spread.crypto`, when written, narrow
+each kind to the tickers they name -- one commented out is not traded -- and a
+ticker in `tradfi` counts as a stock, for one listed after this build. A market
+the app files under pre-launch (`PRE_LAUNCH_BASES`) is neither, and is never
+picked.
 """
 
 from __future__ import annotations
@@ -35,14 +37,20 @@ from .taking import REMAINDER_MARGIN, side_depth
 # Stocks, indices and commodities: what the exchange charges the tradfi fee
 # on. By base asset, so a new quote currency changes nothing.
 TRADFI_BASES = frozenset({
-    # Listed on BULK when this was written.
-    "CRCL", "MSTR", "MU", "NVDA", "SKHYNIX", "SNDK", "SPACEX", "TSLA", "US500",
+    # What app.bulk.trade lists as stocks (its TradFi tab), December 2026.
+    # PAXG, a gold token, is a coin there and so here.
+    "AAPL", "ANT", "CRCL", "META", "MINIMAX", "MSTR", "MU", "NET", "NVDA",
+    "QQQ", "SKHYNIX", "SNDK", "SOXL", "SPACEX", "TSLA", "US500",
     # Likely next: the large US names, and the usual index and metal tickers.
-    "AAPL", "AMD", "AMZN", "ARM", "AVGO", "BABA", "COIN", "GOOG", "GOOGL",
-    "HOOD", "INTC", "META", "MSFT", "NFLX", "ORCL", "PLTR", "SMCI", "TSM",
+    "AMD", "AMZN", "ARM", "AVGO", "BABA", "COIN", "GOOG", "GOOGL",
+    "HOOD", "INTC", "MSFT", "NFLX", "ORCL", "PLTR", "SMCI", "TSM",
     "SAMSUNG", "US100", "US30", "SPX", "NDX", "NAS100", "XAU", "XAG", "GOLD",
     "SILVER", "WTI", "BRENT",
 })
+
+# What app.bulk.trade files under pre-launch: neither a stock nor a coin, and
+# auto-spread picks it in no mode -- VAR trades at 3x, on a book of its own.
+PRE_LAUNCH_BASES = frozenset({"VAR"})
 
 
 def base_of(symbol: str) -> str:
@@ -50,9 +58,15 @@ def base_of(symbol: str) -> str:
 
 
 def asset_class(symbol: str, extra: Iterable[str] = ()) -> str:
-    """'tradfi' or 'crypto'. `extra` names symbols or bases counted as tradfi."""
+    """'tradfi', 'crypto' or 'pre-launch'. `extra` names symbols or bases
+    counted as tradfi, whatever the lists here say."""
     named = {name.upper() for name in extra}
-    if symbol.upper() in named or base_of(symbol) in named or base_of(symbol) in TRADFI_BASES:
+    base = base_of(symbol)
+    if symbol.upper() in named or base in named:
+        return "tradfi"
+    if base in PRE_LAUNCH_BASES:
+        return "pre-launch"
+    if base in TRADFI_BASES:
         return "tradfi"
     return "crypto"
 
@@ -65,7 +79,7 @@ def named(symbol: str, tickers: Iterable[str]) -> bool:
 
 def wanted(symbol: str, settings: AutoSpreadConfig) -> bool:
     kind = asset_class(symbol, settings.tradfi or ())
-    if settings.markets not in ("all", kind):
+    if kind == "pre-launch" or settings.markets not in ("all", kind):
         return False
     tickers = settings.tradfi if kind == "tradfi" else settings.crypto
     return tickers is None or named(symbol, tickers)
