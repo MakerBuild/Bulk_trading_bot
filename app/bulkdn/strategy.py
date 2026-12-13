@@ -3179,11 +3179,14 @@ class Strategy:
             return False
         self._stack_checked_at = now
 
-        by_accounts: dict[tuple, list[str]] = {}
+        # A copy, read before the margin check awaits: a group that finishes
+        # meanwhile is dropped from `_groups`, and looking it up after the
+        # await ended a live run on a KeyError.
+        by_accounts: dict[tuple, dict[str, Group]] = {}
         for key, group in self._groups.items():
-            by_accounts.setdefault(tuple(group.accounts), []).append(key)
-        for accounts, keys in by_accounts.items():
-            trading = frozenset(self._groups[key].symbol for key in keys)
+            by_accounts.setdefault(tuple(group.accounts), {})[key] = group
+        for accounts, held in by_accounts.items():
+            trading = frozenset(group.symbol for group in held.values())
             if self._pairs:
                 pick = self._next_pair(trading)
             else:
@@ -3193,6 +3196,11 @@ class Strategy:
                 continue
             needed = sum(self._leg_margin(symbol, sizes) for symbol in pick)
             now_used, after = await self._margin_ratio(accounts, needed)
+            if any(key not in self._groups for key in held):
+                # One of their groups finished during the read: the accounts
+                # may be back in the pool, where the next draw takes them, and
+                # the margin just read no longer describes them.
+                continue
             if after is None or after > limit:
                 if after is not None:
                     log.info(
@@ -3201,7 +3209,7 @@ class Strategy:
                         "+".join(pick), limit * 100,
                     )
                 continue
-            base = self._groups[keys[0]]
+            base = next(iter(held.values()))
             first_is_buy = self._rng.random() < 0.5
             groups = [
                 Group(

@@ -294,3 +294,19 @@ async def test_telegram_offers_the_stacking_limit(settings_file):  # noqa: F811
     await h.c.press("setauto:tradfi")
     section = await h.c.press("cfg:pool")
     assert "Stack up to MMR: 0" in all_labels(section)
+
+
+async def test_a_group_that_finishes_during_the_margin_read_is_not_stacked_on(tmp_path):
+    # Live: "run failed (KeyError: 'g171:US500-USD')". The margin read awaits;
+    # the accounts' only group finished meanwhile and was dropped from _groups.
+    obj = stacking(tmp_path)
+    read = obj._margin_ratio
+
+    async def finishing(accounts, needed):
+        result = await read(accounts, needed)
+        obj._groups.clear()
+        return result
+
+    obj._margin_ratio = finishing
+    assert not await obj._stack_group(set(), {NVDA: 1.0, TSLA: 1.0, MU: 1.0})
+    assert not obj.started
