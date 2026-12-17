@@ -178,8 +178,9 @@ auto_spread.markets: tradfi   stocks and indices only (NVDA, TSLA, MU, ...)
   shows how many slices a side the chosen market needs;
 - a market too thin for one minimum order inside `taking.max_slippage_bps` is
   passed over, and so is one paused for a big move or suspended by the exchange;
-- a market listed under `markets:` trades with its own size and leverage there,
-  switched on or not; any other trades `auto_spread.notional_usd` at
+- a market switched on under `markets:` (`enabled: true`) trades with its own
+  size and leverage there; any other, one switched off there included, trades
+  `auto_spread.notional_usd` at
   `auto_spread.leverage`, cut to the market's own maximum;
 - each market is sized against the margin on its own, because an account is
   in one group at a time. A market whose minimum order the margin cannot

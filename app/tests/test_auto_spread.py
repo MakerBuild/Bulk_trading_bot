@@ -136,16 +136,35 @@ def config_for(kind="all", markets=None):
     )
 
 
-def test_a_configured_market_keeps_its_size_and_any_other_gets_the_auto_size():
-    legs = {leg.symbol: leg for leg in autospread.auto_legs(config_for(), LISTED)}
+def nvda_entry(enabled):
+    return [LegConfig(symbol="NVDA-USD", notional_usd=1200, enabled=enabled,
+                      notional_span=Span(800, 1200), leverage=10)]
+
+
+def test_a_market_switched_on_keeps_its_size_and_any_other_gets_the_auto_size():
+    legs = {leg.symbol: leg for leg in autospread.auto_legs(
+        config_for(markets=nvda_entry(True)), LISTED)}
     assert set(legs) == {"BTC-USD", "ETH-USD", "NVDA-USD", "TSLA-USD"}
     nvda = legs["NVDA-USD"]
-    assert nvda.enabled, "a market switched off in the file is still one to pick from"
+    assert nvda.enabled
     assert (nvda.notional_span.low, nvda.notional_span.high) == (800, 1200)
+    assert nvda.leverage == 10
     btc = legs["BTC-USD"]
     assert (btc.notional_span.low, btc.notional_span.high) == (100, 150)
     assert btc.notional_usd == 150 and btc.leverage == 20
     btc.validate("btc")
+
+
+def test_a_market_switched_off_trades_the_auto_size_and_leverage():
+    """It used to keep its own $100 at 10x: switching AAPL off in Per-market
+    sizes left it trading that, whatever Size per cycle and Leverage said."""
+    legs = {leg.symbol: leg for leg in autospread.auto_legs(
+        config_for(markets=nvda_entry(False)), LISTED)}
+    nvda = legs["NVDA-USD"]
+    assert nvda.enabled, "still one to pick from"
+    assert (nvda.notional_span.low, nvda.notional_span.high) == (100, 150)
+    assert nvda.notional_usd == 150 and nvda.max_order_notional_usd == 150
+    assert nvda.leverage == min(20, LISTED["NVDA-USD"].get("maxLeverage", 50))
 
 
 def test_leverage_is_cut_to_the_markets_own_ceiling():

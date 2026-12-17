@@ -945,8 +945,8 @@ class Controller:
             for leg in on
         ) or "none switched on"
         if self.config.mode == "auto-spread":
-            markets = (f"{self._markets_line()} -- one listed under 📈 Per-market sizes "
-                       "trades its own size; any other the 📏 Size & leverage size")
+            markets = (f"{self._markets_line()} -- one switched on (✅) under 📈 Per-market "
+                       "sizes trades its own size; any other the 📏 Size & leverage size")
         auto = self.config.mode == "auto-spread"
         # The sections this mode uses, then the tickers where auto-spread
         # picks from them, then the per-market sizes: in auto-spread they
@@ -1000,8 +1000,11 @@ class Controller:
         on = sum(1 for leg in self.config.markets if leg.enabled)
         return Reply(
             f"{note}<b>📈 Per-market sizes</b>: {on} of {len(self.config.markets)} switched on. "
-            "Every market switched on trades at the same time.\n"
-            "Tap one for its size, leverage and order settings." + self._later(),
+            + ("In auto-spread a market switched on (✅) here trades its own size and "
+               "leverage; one switched off trades 📏 Size & leverage.\n"
+               if self.config.mode == "auto-spread"
+               else "Every market switched on trades at the same time.\n")
+            + "Tap one for its size, leverage and order settings." + self._later(),
             rows,
         )
 

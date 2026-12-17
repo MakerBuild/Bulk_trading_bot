@@ -135,16 +135,19 @@ def candidates(listed: dict[str, dict], settings: AutoSpreadConfig) -> list[str]
 def auto_legs(config: Config, listed: dict[str, dict], keep: Iterable[str] = ()) -> list[LegConfig]:
     """One market entry per candidate, as the run's `markets` list.
 
-    A market the settings file already has keeps its own numbers there --
-    switched on here whether or not it is there. Any other is sized from
-    `auto_spread`, at its leverage cut to the market's own ceiling. `keep`
+    A market switched on in the settings file's `markets:` keeps its own
+    numbers there. Any other -- one switched off there included -- is sized
+    from `auto_spread`, at its leverage cut to the market's own ceiling.
+    Switched-off entries used to override too, so turning a market off in
+    📈 Per-market sizes left it trading $100 at 10x with Size per cycle and
+    Leverage set to something else, and nothing on screen said why. `keep`
     are markets with a cycle still open, which this run must be able to
     finish whatever the choice of kind.
     """
     settings = config.auto_spread
     symbols = candidates(listed, settings)
     symbols += sorted(set(keep) - set(symbols))
-    configured = {leg.symbol: leg for leg in config.markets}
+    configured = {leg.symbol: leg for leg in config.markets if leg.enabled}
     legs = []
     for symbol in symbols:
         ceiling = float((listed.get(symbol) or {}).get("maxLeverage") or MAX_LEVERAGE)
