@@ -393,6 +393,16 @@ that traded or earned, and a line per such week. It reads everything since
 September, so it takes a few minutes.
 **🔔 Every Saturday** sends the report on its own, about 30 minutes after the
 payout.
+**💸 Cost, this week**, under every 📊 Status answer, is the same report for the
+week in progress, up to now: every run of the week, where the status's own cost
+line counts the current run only.
+
+The exchange returns only each account's latest few thousand trades, and says
+nothing when it stops. An account that trades a lot loses its older trades within
+days. The report notices: an account opened inside the week is then counted from
+the totals the exchange keeps for it (fees, realized and open result, funding),
+less anything after the week, and its volume before the cut is worked out from
+the fee rate. Otherwise the report says the figures are a lower bound.
 
 ---
 

@@ -399,19 +399,87 @@ async def test_week_all_asks_for_it_too_and_twice_is_once(tmp_path):
     assert len(h.asked) == 1
 
 
-async def test_status_offers_the_all_time_cost_this_week_included(tmp_path):
-    h = AllWeeks(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+async def test_status_offers_this_weeks_cost_so_far(tmp_path):
+    h = Weekly(tmp_path, now=dt.datetime(2026, 11, 4, 9, 0, tzinfo=UTC))
     status = await h.say("📊 Status")
-    started = await h.c.press(button(status, "💸 Cost, all time"))
-    assert "this week included" in started.text
+    started = await h.c.press(button(status, "💸 Cost, this week"))
+    assert "Week 9" in started.text and "to now" in started.text
     # Still a Status answer: its buttons stay under it.
     assert button(started, "🔄 Refresh") == "refresh:status"
-    assert "already being put together" in (await h.c.press("costall:")).text
+    assert "already being put together" in (await h.c.press("costweek:")).text
     await h.finished()
-    # Week 13 is the last finished one on Dec 6, so week 14 is the one running.
-    assert h.asked == [([[M1, S1], [M2]], list(range(1, 15)))]
+    # Week 8 is the last finished one on Nov 4, so week 9 is the one running.
+    assert h.built == [([[M1, S1], [M2]], 9)]
     sent = h.sent[-1]
-    assert sent.startswith("💸 <b>Cost, all time</b>") and "spread/slippage" in sent
+    assert sent.startswith("💸 <b>Cost, week 9 so far</b>") and "UTC -> now" in sent
+    assert "spread/slippage" in sent and "AURA" not in sent
+
+
+async def test_the_button_under_an_older_status_still_answers(tmp_path):
+    h = Weekly(tmp_path, now=dt.datetime(2026, 11, 4, 9, 0, tzinfo=UTC))
+    assert "Week 9" in (await h.c.press("costall:")).text
+
+
+# -- the exchange keeps only each account's latest trades ----------------------------
+
+NEW = "Nnnn3333"
+CUT = START + 3 * DAY  # the oldest trade the exchange still returns
+
+
+def lifetime_post(opened, later=()):
+    """An account opened at `opened` that paid $10 fees and $1 spread in all;
+    the exchange returns only its trades from CUT on ($2 of the fees)."""
+    def answer(body):
+        user, kind = body["user"], body["type"]
+        assert user == NEW
+        if kind == "fullAccount":
+            return {"fullAccount": {"margin": {
+                "totalMargin": 489.0, "unrealizedPnl": 0.0, "fees": -10.0,
+                "realizedPnl": -1.0, "funding": 0.0}, "positions": []}}
+        rows = {
+            "fills": [*later,
+                      fill(NEW, False, 10.0, 100.0, -1.0, CUT + DAY, 2),
+                      fill(NEW, True, 10.0, 100.0, -1.0, CUT, 1)],
+            "fundingHistory": [],
+            "activityHistory": [{"from": OUTSIDE, "to": NEW, "amount": 500.0,
+                                 "status": "completed", "timestamp": ns(opened)}],
+        }[kind]
+        return {"data": rows, "page": {"nextCursor": None}}
+    return answer
+
+
+def cut_report(opened, later=()):
+    return weekly.build_report("https://api", [[NEW]], 9, post=lifetime_post(opened, later),
+                               get_json=get_json)
+
+
+def test_an_account_opened_this_week_counts_from_its_own_totals():
+    r = cut_report(START + DAY)
+    assert r.fees == pytest.approx(10.0) and r.price == pytest.approx(1.0)
+    # $2,000 read for $2 of fees: the $10 paid stands for $10,000.
+    assert r.volume == pytest.approx(10_000.0)
+    assert r.balance_start == 0.0 and r.spent == pytest.approx(11.0)
+    assert any("own totals" in c for c in r.caveats)
+
+
+def test_trades_after_the_week_are_taken_off_its_totals():
+    later = [fill(NEW, True, 1.0, 100.0, -0.5, END + DAY, 3)]
+    r = cut_report(START + DAY, later)
+    assert r.fees == pytest.approx(9.5)
+    # $2,100 read for $2.50 of fees: the $10 paid stands for $8,400, less the
+    # $100 traded after the week.
+    assert r.volume == pytest.approx(8_300.0)
+
+
+def test_an_older_account_cut_short_is_flagged_a_lower_bound():
+    r = cut_report(START - 30 * DAY)
+    assert r.fees == pytest.approx(2.0)
+    assert any("lower bound" in c for c in r.caveats)
+
+
+def test_a_whole_history_is_not_flagged():
+    r = report()
+    assert not any("lower bound" in c or "own totals" in c for c in r.caveats)
 
 
 def test_the_week_in_progress_ends_the_summary_at_now():
