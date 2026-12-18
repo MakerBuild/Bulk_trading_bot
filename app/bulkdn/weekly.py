@@ -370,16 +370,21 @@ class Summary:
         return sum(report.total_points for report in self.reports)
 
 
-def render_summary(summary: Summary) -> list[str]:
-    """The average cost across every week, then one line per active week."""
+def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str]:
+    """The average cost across every week, then one line per active week.
+
+    `now` falls inside the last week when it is the week in progress (the
+    all-time figure): the header then ends at "now", not at a date to come.
+    """
     reports = summary.reports
     if not reports:
         return ["No finished week yet."]
     first, last = reports[0], reports[-1]
     active = summary.active
     spent, volume, points = summary.spent, summary.total("volume"), summary.points
+    until = "now" if now is not None and now < last.end else f"{last.end:%b %d} UTC"
     lines = [
-        f"Weeks {first.week}-{last.week}: {first.start:%b %d} -> {last.end:%b %d} UTC, "
+        f"Weeks {first.week}-{last.week}: {first.start:%b %d} -> {until}, "
         f"{len(active)} with trading or AURA",
         f"Spent     ${spent:,.2f}",
         f"  fees ${_money(summary.total('fees'))} + spread/slippage "

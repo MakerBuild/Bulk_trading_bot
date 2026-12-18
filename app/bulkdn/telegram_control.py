@@ -121,8 +121,16 @@ WEEKLY_POINTS_WAIT = dt.timedelta(hours=6)
 # reports may be put together at once -- each reads every account's history.
 WEEKS_OFFERED = 8
 MAX_REPORTS_AT_ONCE = 3
-# The key the all-weeks summary is filed under among the reports in progress.
+# The keys the all-weeks summary and the all-time cost are filed under among
+# the reports in progress.
 ALL_WEEKS = 0
+ALL_TIME = -1
+
+
+def _status_buttons() -> list:
+    """Under every Status answer. The status's cost line is this run's; the
+    second button adds up the accounts' whole history, this week included."""
+    return [[("🔄 Refresh", "refresh:status"), ("💸 Cost, all time", "costall:")]]
 # How long a typed answer to "send the new value" is waited for.
 INPUT_TTL_S = 300.0
 
@@ -168,7 +176,8 @@ telegram:
 
 HELP = (
     "<b>Buttons below</b>\n"
-    "📊 Status -- the run, or positions and orders when idle\n"
+    "📊 Status -- the run, or positions and orders when idle; 💸 Cost, all time under it "
+    "adds up fees and spread over the accounts' whole history\n"
     "▶️ Run -- start a run with the targets in settings.yaml\n"
     "⏹ Stop -- stop the run and cancel its orders; positions stay\n"
     "🛑 Close all -- close every position: at market, with limit orders, or by the book (stops a run first)\n"
@@ -541,6 +550,8 @@ class Controller:
             return self._ask_week(int(code) if code.isdigit() else None)
         if action == "wkall":
             return self._ask_all_weeks()
+        if action == "costall":
+            return self._ask_all_time()
         if action == "wkauto":
             return self._switch_weekly(code == "on")
         if action in ("cfg", "mkt", "edit", "mon", "madd", "tick", "tickt", "ticka", "tickx"):
@@ -563,7 +574,7 @@ class Controller:
     # -- answers -----------------------------------------------------------------
 
     async def _status(self) -> Reply:
-        refresh = [[("🔄 Refresh", "refresh:status")]]
+        refresh = _status_buttons()
         if self.busy and self.work_kind == "close":
             return Reply("Closing positions...", refresh)
         if self.busy and self.work_kind == "transfer":
@@ -1364,28 +1375,59 @@ class Controller:
             return Reply(f"{len(self._reports)} reports are being put together -- ask again "
                          "once one of them has arrived.", self._week_buttons(latest))
         start, _ = weekly.week_window(1)
-        self._reports[ALL_WEEKS] = asyncio.get_running_loop().create_task(self._send_all_weeks(latest))
+        self._reports[ALL_WEEKS] = asyncio.get_running_loop().create_task(
+            self._send_summary(latest, "📊 <b>Average cost, all weeks</b>", "all-weeks summary")
+        )
         return Reply(
             f"⏳ Weeks 1-{latest}, from {start:%b %d}: reading every account's whole history "
             "-- this takes a few minutes.",
             self._week_buttons(latest),
         )
 
-    async def _send_all_weeks(self, latest: int) -> None:
+    def _ask_all_time(self) -> Reply:
+        """Fees and spread over the accounts' whole history, this week included.
+
+        The all-weeks summary stops at the last finished week; this is the same
+        sum carried up to now, for the Status screen, whose cost line is only
+        the current run's.
+        """
+        status = _status_buttons()
+        if self.reports_fn is None or self.trees_fn is None:
+            return Reply("The all-time cost is not available here.", status)
+        self._reports = {w: task for w, task in self._reports.items() if not task.done()}
+        if ALL_TIME in self._reports:
+            return Reply("The all-time cost is already being put together -- it will arrive "
+                         "shortly.", status)
+        if len(self._reports) >= MAX_REPORTS_AT_ONCE:
+            return Reply(f"{len(self._reports)} reports are being put together -- ask again "
+                         "once one of them has arrived.", status)
+        current = weekly.last_finished_week(self.utcnow()) + 1
+        start, _ = weekly.week_window(1)
+        self._reports[ALL_TIME] = asyncio.get_running_loop().create_task(
+            self._send_summary(current, "💸 <b>Cost, all time</b>", "all-time cost")
+        )
+        return Reply(
+            f"⏳ Everything since {start:%b %d}, this week included: reading every account's "
+            "whole history -- this takes a few minutes.",
+            status,
+        )
+
+    async def _send_summary(self, last_week: int, title: str, what: str) -> None:
+        """Weeks 1 to `last_week` added up, sent under `title`."""
         try:
             trees, problem = await self._read_trees()
             if problem is not None:
                 raise RuntimeError(f"could not list the accounts: {problem}")
             accounts = [list(tree.accounts) for tree in trees]
             reports = await asyncio.to_thread(
-                self.reports_fn, copy.deepcopy(self.config), accounts, list(range(1, latest + 1))
+                self.reports_fn, copy.deepcopy(self.config), accounts, list(range(1, last_week + 1))
             )
         except Exception as exc:  # noqa: BLE001 - reported
-            log.warning("all-weeks summary failed: %s", describe(exc))
-            await self.send(f"⚠️ The all-weeks summary failed: {html.escape(describe(exc))}")
+            log.warning("%s failed: %s", what, describe(exc))
+            await self.send(f"⚠️ The {what} failed: {html.escape(describe(exc))}")
             return
-        lines = weekly.render_summary(weekly.Summary(reports))
-        await self.send("📊 <b>Average cost, all weeks</b>", plain="\n".join(lines), pre=True)
+        lines = weekly.render_summary(weekly.Summary(reports), now=self.utcnow())
+        await self.send(title, plain="\n".join(lines), pre=True)
 
     def _switch_weekly(self, on: bool) -> Reply:
         now = self.utcnow()

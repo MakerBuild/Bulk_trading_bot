@@ -397,3 +397,27 @@ async def test_week_all_asks_for_it_too_and_twice_is_once(tmp_path):
     assert "already being put together" in (await h.say("/week all")).text
     await h.finished()
     assert len(h.asked) == 1
+
+
+async def test_status_offers_the_all_time_cost_this_week_included(tmp_path):
+    h = AllWeeks(tmp_path, now=dt.datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+    status = await h.say("📊 Status")
+    started = await h.c.press(button(status, "💸 Cost, all time"))
+    assert "this week included" in started.text
+    # Still a Status answer: its buttons stay under it.
+    assert button(started, "🔄 Refresh") == "refresh:status"
+    assert "already being put together" in (await h.c.press("costall:")).text
+    await h.finished()
+    # Week 13 is the last finished one on Dec 6, so week 14 is the one running.
+    assert h.asked == [([[M1, S1], [M2]], list(range(1, 15)))]
+    sent = h.sent[-1]
+    assert sent.startswith("💸 <b>Cost, all time</b>") and "spread/slippage" in sent
+
+
+def test_the_week_in_progress_ends_the_summary_at_now():
+    reports = all_weeks((9,))
+    inside = reports[-1].start + dt.timedelta(days=2)
+    assert "-> now," in weekly.render_summary(weekly.Summary(reports), now=inside)[0]
+    after = reports[-1].end + dt.timedelta(days=1)
+    assert f"-> {reports[-1].end:%b %d} UTC," in weekly.render_summary(
+        weekly.Summary(reports), now=after)[0]
