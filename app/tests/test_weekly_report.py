@@ -459,7 +459,9 @@ def test_an_account_opened_this_week_counts_from_its_own_totals():
     # $2,000 read for $2 of fees: the $10 paid stands for $10,000.
     assert r.volume == pytest.approx(10_000.0)
     assert r.balance_start == 0.0 and r.spent == pytest.approx(11.0)
-    assert any("own totals" in c for c in r.caveats)
+    # No note about it: only the volume, worked out, is marked.
+    assert not r.caveats and r.volume_estimated
+    assert "Volume    ~$10,000" in "\n".join(weekly.render(r))
 
 
 def test_trades_after_the_week_are_taken_off_its_totals():
@@ -479,7 +481,8 @@ def test_an_older_account_cut_short_is_flagged_a_lower_bound():
 
 def test_a_whole_history_is_not_flagged():
     r = report()
-    assert not any("lower bound" in c or "own totals" in c for c in r.caveats)
+    assert not any("lower bound" in c for c in r.caveats) and not r.volume_estimated
+    assert "Volume    $" in "\n".join(weekly.render(r))
 
 
 def test_the_week_in_progress_ends_the_summary_at_now():

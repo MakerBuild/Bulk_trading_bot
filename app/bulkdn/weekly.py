@@ -87,6 +87,8 @@ class WeekReport:
     price: float = 0.0
     funding: float = 0.0
     volume: float = 0.0
+    # Part of the volume worked out from fees, the trades being cut short.
+    volume_estimated: bool = False
     # master pubkey -> {category: points} for this week.
     points: dict[str, dict[str, float]] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
@@ -328,12 +330,8 @@ def week_from(history: History, week: int) -> WeekReport:
             report.funding += life["funding"] + sum(
                 float(r.get("payment") or 0.0) for r in _after(funding, t1))
             report.volume += _volume_estimate(fills, user, life["fees"]) - later.volume_usd
-            report.caveats.append(
-                f"{user[:6]}: the exchange returned its trades only from "
-                f"{dt.datetime.fromtimestamp(_oldest(fills), UTC):%b %d %H:%M} UTC; fees and "
-                "spread are the account's own totals, as it was opened this week, and the "
-                "volume before then is worked out from the fee rate"
-            )
+            # Fees and spread are exact; the volume is worked out, shown as "~".
+            report.volume_estimated = True
         else:
             _note_if_cut_short(report, history, user, account, fills, t0)
         for row in _between(activity, t0, t1):
@@ -524,7 +522,8 @@ def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str
     ]
     if volume:
         bps = spent / volume * 1e4
-        lines.append(f"Volume    ${volume:,.0f}  ({bps:.2f} bps, ${spent / volume * 1e6:,.0f} per $1M)")
+        about = "~" if any(r.volume_estimated for r in reports) else ""
+        lines.append(f"Volume    {about}${volume:,.0f}  ({bps:.2f} bps, ${spent / volume * 1e6:,.0f} per $1M)")
     else:
         lines.append("Volume    $0")
     lines.append(f"AURA      {points:,.0f}")
@@ -612,7 +611,8 @@ def render(
                  f" + funding ${_money(report.funding)}")
     if report.volume:
         bps = report.spent / report.volume * 1e4
-        lines.append(f"Volume    ${report.volume:,.0f}  ({bps:.2f} bps, {bps / 100:.4f}%)")
+        about = "~" if report.volume_estimated else ""
+        lines.append(f"Volume    {about}${report.volume:,.0f}  ({bps:.2f} bps, {bps / 100:.4f}%)")
     else:
         lines.append("Volume    $0")
     if report.points and not running:  # a week's AURA is paid when it ends

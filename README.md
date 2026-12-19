@@ -402,7 +402,7 @@ nothing when it stops. An account that trades a lot loses its older trades withi
 days. The report notices: an account opened inside the week is then counted from
 the totals the exchange keeps for it (fees, realized and open result, funding),
 less anything after the week, and its volume before the cut is worked out from
-the fee rate. Otherwise the report says the figures are a lower bound.
+the fee rate (shown with a `~`). Otherwise the report says the figures are a lower bound.
 
 ---
 
