@@ -93,6 +93,10 @@ SECTIONS: dict[str, tuple[str, list[Setting]]] = {
                 "stays within this, e.g. 0.6; 0 = one group at a time",
                 lambda c: c.auto_spread.max_mmr,
                 modes=('auto-spread',)),
+        Setting("level", TOP, "rebalance_usd", "Rebalance at $ apart", "number",
+                "after a group finishes, move margin between a master and its subs once "
+                "their balances differ by more than this, e.g. 300; 0 = off",
+                lambda c: c.rebalance_usd),
         Setting("hedgers", "pool", "max_takers", "Accounts per hedge", "int",
                 "how many accounts may share one hedge (delta-neutral always uses 1)",
                 lambda c: c.max_takers,
@@ -297,6 +301,9 @@ def summary(config: Any) -> list[str]:
         )
     else:
         lines.append(f"{groups} · Margin used {_value('margin', config)}")
+    apart = BY_ID["level"].read(config)
+    if apart:
+        lines.append(f"Rebalance when accounts are ${shown(apart)} apart")
     lines.append(
         f"Fee budget {_limit('burn', config)} · Volume {_limit('volume', config)}"
         f" · Hold {_value('hold', config)} min"

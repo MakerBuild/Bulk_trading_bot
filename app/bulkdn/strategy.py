@@ -28,6 +28,7 @@ import asyncio
 import logging
 import random
 import time
+from collections.abc import Callable
 
 from bulk_api.common import Side, TimeInForce, Topic
 
@@ -55,6 +56,7 @@ from .pairing import Group, Pairing
 from .pause import PauseGate
 from .positions import PositionBook, SeenTrades
 from .scripts import script
+from .rebalance import level, read_balance
 from .reconcile import (
     cancel_all_orders,
     flatten,
@@ -64,6 +66,7 @@ from .reconcile import (
 from .retry import describe
 from .risk import RiskMonitor
 from .state import Phase, StateStore, StrategyState
+from .tx import ACCEPTED, UNKNOWN
 from .window import WindowTitle
 from .ws_compat import fill_trade_id
 import contextlib
@@ -78,6 +81,9 @@ DOUBT_WINDOW_S = 120.0
 AUTO_SPREAD_SAY_AGAIN_S = 60.0
 # The least time between two reads of the accounts' margin for stacking.
 STACK_CHECK_S = 5.0
+# At least this long between two balance checks. Also how long a transfer whose
+# outcome is unknown has to show in the balances before they are read again.
+REBALANCE_CHECK_S = 60.0
 
 # A fill that reaches us this much later than its socket's usual delay says the
 # socket is running behind; the socket is then distrusted for this long, renewed
@@ -386,6 +392,14 @@ class Strategy:
         self._rng = random.Random()
         # When stacking last read the accounts' margin. See `_stack_group`.
         self._stack_checked_at = 0.0
+        # Moves margin inside one master's tree: (from, to, amount) ->
+        # (outcome, detail), blocking. Set by the runtime, which holds the
+        # keys. Without it nothing is levelled.
+        self.transfer: Callable[[str, str, float], tuple[str, str]] | None = None
+        # Accounts of groups that finished since their balances were last
+        # compared, and when that was. See `_rebalance`.
+        self._rebalance_due: set[str] = set()
+        self._rebalanced_at = NEVER
 
     @property
     def all_sessions(self) -> list[AccountSession]:
@@ -2980,6 +2994,7 @@ class Strategy:
             else:
                 if self.pairing is not None:
                     self.pairing.release(group_id)
+                self._rebalance_due.update(group.accounts)
                 self._groups.pop(key, None)
                 self._group_ids.pop(key, None)
                 # The leg's state is kept, not dropped: a group that halted
@@ -3088,6 +3103,10 @@ class Strategy:
                     )
                     break
 
+                # Before a new group takes the accounts: nothing opens on them
+                # while this waits for the exchange.
+                await self._rebalance()
+
                 if (
                     self.pairing is not None
                     and not self.pairing.can_draw()
@@ -3151,6 +3170,105 @@ class Strategy:
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+
+    async def _rebalance(self) -> None:
+        """Level a master and its subs once a group of theirs has finished.
+
+        A hedged pair moves money from one account to the other, and both the
+        sizes and the stacking are held to the smaller one. Only with
+        `rebalance_usd` set, only inside one master's tree -- margin cannot
+        cross to another -- and only while none of the tree's groups is opening
+        or closing: an open is about to use the margin, and a half-closed pair
+        reads as a difference that is about to vanish. A group that is holding
+        is no obstacle; with stacking there is nearly always one.
+        """
+        threshold = self.config.rebalance_usd
+        if not threshold or self.transfer is None or not self._rebalance_due:
+            return
+        if time.monotonic() - self._rebalanced_at < REBALANCE_CHECK_S:
+            return
+        for tree in self._trees():
+            if len(tree) < 2:
+                self._rebalance_due.difference_update(tree)
+                continue
+            if self._rebalance_due.isdisjoint(tree) or not self._tree_is_quiet(tree):
+                continue
+            self._rebalance_due.difference_update(tree)
+            try:
+                settled = await self._level_tree(tree, threshold)
+            finally:
+                self._rebalanced_at = time.monotonic()
+            if not settled:
+                self._rebalance_due.update(tree)
+
+    def _tree_is_quiet(self, tree: list[str]) -> bool:
+        """No group on these accounts is opening, closing, or about to start."""
+        accounts = set(tree)
+        for key, group in self._groups.items():
+            leg = self.state.legs.get(key)
+            if not accounts.isdisjoint(group.accounts) and (
+                leg is None or leg.phase not in (Phase.HOLD, Phase.COMPLETE)
+            ):
+                return False
+        # Drawn, but its task has not run yet, so it is not in `_groups`.
+        started = set(self._group_ids.values())
+        return self.pairing is None or all(
+            group_id in started or accounts.isdisjoint(group.accounts)
+            for group_id, group in self.pairing.active.items()
+        )
+
+    async def _level_tree(self, tree: list[str], threshold: float) -> bool:
+        """Compare these accounts and move what is needed. False: ask again.
+
+        A transfer that was refused is not tried again until the next group
+        finishes. One whose outcome is unknown ends this round, and the
+        balances are read afresh before anything else is sent: repeating it
+        could move the same money twice.
+        """
+        reads = await asyncio.gather(
+            *(asyncio.to_thread(self.sessions[pubkey].full_account) for pubkey in tree),
+            return_exceptions=True,
+        )
+        balances = []
+        for pubkey, account in zip(tree, reads, strict=True):
+            try:
+                if isinstance(account, BaseException):
+                    raise account
+                balances.append(read_balance(pubkey, account))
+            except Exception as exc:  # noqa: BLE001 - nothing is moved on a guess
+                log.warning("rebalance: could not read %s: %s", self._name_of(pubkey), describe(exc))
+                return False
+        moves = level(balances, threshold)
+        if not moves:
+            return True
+        before = ", ".join(f"{self._name_of(b.pubkey)} ${b.equity:,.2f}" for b in balances)
+        for src, dst, amount in moves:
+            what = f"{self._name_of(src)} -> {self._name_of(dst)} ${amount:,.2f}"
+            if self.sessions[src].dry_run:
+                log.info("rebalance: would move %s (%s)", what, before)
+                continue
+            if self._stop.is_set() or self._hedging_suspended:
+                return True
+            log.info("rebalance: moving %s (%s)", what, before)
+            try:
+                outcome, detail = await asyncio.to_thread(self.transfer, src, dst, amount)
+            except Exception as exc:  # noqa: BLE001 - raised before anything was sent
+                outcome, detail = "error", describe(exc)
+            if outcome == ACCEPTED:
+                self._tell_rebalance(f"moved {what} (was {before})")
+                continue
+            log.warning("rebalance: %s: %s (%s)", what, outcome, detail)
+            if outcome == UNKNOWN:
+                self._tell_rebalance(
+                    f"{what}: no answer from the exchange, it may or may not have moved. "
+                    "The balances are read again before anything else is sent."
+                )
+                return False
+            self._tell_rebalance(f"{what}: not moved ({detail})")
+        return True
+
+    def _tell_rebalance(self, text: str) -> None:
+        self.notifier.send_soon(self.notifier.send(prefix="⚖️ rebalance", plain=text))
 
     async def _stack_group(self, running: set, sizes: dict[str, float]) -> bool:
         """Open one more group on accounts already trading, if their margin allows.
@@ -3351,6 +3469,8 @@ class Strategy:
             else:
                 if self.pairing is not None:
                     self.pairing.release(group_id)
+                for group in legs.values():
+                    self._rebalance_due.update(group.accounts)
                 for key in legs:
                     self._groups.pop(key, None)
                     self._group_ids.pop(key, None)

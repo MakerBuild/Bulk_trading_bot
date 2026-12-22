@@ -637,6 +637,9 @@ class Config:
     # smaller account's available margin. Sizes that already fit are used
     # as written.
     max_margin_fraction: float = 0.25
+    # During a run: once a group has finished and two accounts under one
+    # master differ by more than this many dollars, level them. 0 is off.
+    rebalance_usd: float = 0.0
     # How each market is spelled in the settings file, same order as
     # `markets`. An old file says `legs.master_account`, a new one says
     # `markets[0]`, and an error has to name the one the operator will find
@@ -830,6 +833,8 @@ class Config:
                 "max_margin_fraction must be between 0 and 1 "
                 f"(0.25 = a quarter of available margin), got {self.max_margin_fraction}"
             )
+        if self.rebalance_usd < 0:
+            raise ConfigError("rebalance_usd must be >= 0 (0 switches it off)")
         if self.max_phase_minutes < 0:
             raise ConfigError("max_phase_minutes must be >= 0 (0 disables it)")
         try:
@@ -1066,6 +1071,7 @@ _TOP_KEYS = frozenset({
     "max_phase_minutes", "chase_interval_s", "reconcile_interval_s",
     "position_sync_interval_s", "cycles", "execution_target",
     "hedge_tolerance_lots", "overlay_ttl_ms", "max_margin_fraction", "risk",
+    "rebalance_usd",
     "state_file", "log_level", "http_url", "ws_url", "telegram", "access",
     "pause", "taking", "excluded_accounts", "auto_spread",
 })
@@ -1754,6 +1760,7 @@ def _load_config(
         hedge_tolerance_lots=top("hedge_tolerance_lots"),
         overlay_ttl_ms=whole(raw, "overlay_ttl_ms", defaults.overlay_ttl_ms),
         max_margin_fraction=top("max_margin_fraction"),
+        rebalance_usd=top("rebalance_usd"),
         risk=RiskConfig(
             max_net_exposure_usd=risk("max_net_exposure_usd"),
             max_position_usd=risk("max_position_usd"),

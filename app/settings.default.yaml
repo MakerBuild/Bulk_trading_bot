@@ -125,5 +125,9 @@ overlay_ttl_ms: 2000
 
 max_margin_fraction: 0.25
 
+# After a group finishes, level a master and its subs once their balances
+# differ by more than this many dollars, e.g. 300. 0 = off. See README.
+rebalance_usd: 0
+
 state_file: "./app/state/strategy_state.json"
 log_level: INFO

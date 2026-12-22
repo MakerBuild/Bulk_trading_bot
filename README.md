@@ -377,6 +377,19 @@ the bot checks it at startup before anything is saved, so a value it would refus
 leaves the file unchanged. The `telegram:` block, the keys and the exchange
 addresses cannot be changed from the chat.
 
+**Rebalancing during a run** (`rebalance_usd`, or ⚙️ Settings → 👥 Groups & stacking →
+Rebalance at $ apart). A hedged pair earns on one account what it loses on the
+other, so the money drifts to one side, while sizes and stacking are held to the
+smaller account. With `rebalance_usd: 300`, once a group has finished and two
+accounts under one master are more than $300 apart, open result included, the bot
+moves margin to level them, and says so in Telegram. It waits until none of that
+master's groups is opening or closing (one that is holding is no obstacle), sends
+only what the exchange lets the account transfer, and checks at most once a minute.
+A transfer that got no answer is never repeated blindly: the balances are read
+again first. Margin cannot move between masters. `0`, the default, is off; between
+runs, 💰 Margin → ⚖️ Balance margin does the same by hand. It does not help in the
+middle of a long hold when no group finishes.
+
 **📅 Weekly report** covers one AURA week, Saturday 13:00 UTC to Saturday 13:00 UTC.
 It shows the total balance of every account at both ends of the week, money that
 came in from other wallets, what was spent (fees, spread/slippage and funding),

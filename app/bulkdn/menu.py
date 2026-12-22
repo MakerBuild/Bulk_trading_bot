@@ -46,6 +46,7 @@ from .config import AUTO_SPREAD_KINDS, AUTO_SPREAD_LABELS, Config, ConfigError, 
 from .config import load_config
 from . import autospread
 from . import tg_settings
+from .rebalance import settle as _settle
 from .retry import describe
 from .scripts import script, venv_folder
 from . import lock, proxy
@@ -517,30 +518,6 @@ def _create_subaccount(config: Config) -> None:
     else:
         print("\n  not created -- see the exchange's answer above")
     _pause()
-
-
-def _settle(balances: list[tuple[str, str, float]]) -> list[tuple[str, str, float]]:
-    """The transfers that bring a set of balances level, greedily matched."""
-    target = sum(bal for _, _, bal in balances) / len(balances)
-
-    # Anything below a cent is noise; moving it costs a transaction for nothing.
-    senders = [(pk, bal - target) for _, pk, bal in balances if bal - target > 0.01]
-    receivers = [(pk, target - bal) for _, pk, bal in balances if target - bal > 0.01]
-
-    moves = []
-    si = ri = 0
-    while si < len(senders) and ri < len(receivers):
-        (src, surplus), (dst, deficit) = senders[si], receivers[ri]
-        amount = round(min(surplus, deficit), 2)
-        if amount > 0.01:
-            moves.append((src, dst, amount))
-        senders[si] = (src, surplus - amount)
-        receivers[ri] = (dst, deficit - amount)
-        if senders[si][1] <= 0.01:
-            si += 1
-        if receivers[ri][1] <= 0.01:
-            ri += 1
-    return moves
 
 
 @dataclass

@@ -55,6 +55,7 @@ from .reconcile import (
 )
 from .retry import describe
 from .risk import RiskMonitor
+from .tx import ACCEPTED, REJECTED, UNKNOWN, UNSENT
 from .settings import current_leverage, set_leverage
 from .sizing import InsufficientMargin, plan_sizes, resolve_notionals
 from .autospread import KIND_LABELS, auto_legs, not_listed
@@ -940,7 +941,28 @@ class Runtime:
                 if session.pubkey == session.client.account_pubkey
             ),
         )
+        strategy.transfer = self._transfer
         return strategy
+
+    def _transfer(self, src: str, dst: str, amount: float) -> tuple[str, str]:
+        """Move margin between two accounts of one master. (outcome, detail).
+
+        Blocking. Signed by the key that owns both ends, as every transfer is.
+        """
+        from bulk_api.common import SignatureDomain
+
+        from .subaccounts import submit_transfer
+
+        _result, outcome, detail = submit_signed(
+            submit_transfer,
+            http_url=self.config.http_url,
+            private_key=self._key_for(self.sessions[src]),
+            domain=SignatureDomain[self.config.signature_domain_name],
+            from_pubkey=src,
+            to_pubkey=dst,
+            margin_amount=amount,
+        )
+        return outcome, detail
 
 
 # -- commands --------------------------------------------------------------
@@ -1382,12 +1404,7 @@ def _tree_holding(config: Config, pubkey: str) -> tuple[str, list[str]] | None:
 # the exchange without an answer; this turns that into what the operator is
 # told.
 
-ACCEPTED = "accepted"
-REJECTED = "rejected"
-UNKNOWN = "unknown"
-# Every attempt failed before anything reached the exchange -- refused
-# connection, DNS, connect timeout. Nothing can have been applied.
-UNSENT = "unsent"
+# The four are in tx.py, where the run's own transfers read them too.
 
 # Exit code for "sent, but whether it took effect cannot be known from here".
 # Distinct from 1 so a script -- and the menu -- can tell "refused, safe to fix

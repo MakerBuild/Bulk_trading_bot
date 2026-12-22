@@ -25,6 +25,16 @@ from bulk_api.common.signer import SignatureDomain, TransactionSigner
 from .retry import post_signed
 
 
+# What became of a signed account action. How each is told apart is at
+# `cli.submit_signed`.
+ACCEPTED = "accepted"
+REJECTED = "rejected"
+UNKNOWN = "unknown"
+# Every attempt failed before anything reached the exchange -- refused
+# connection, DNS, connect timeout. Nothing can have been applied.
+UNSENT = "unsent"
+
+
 def write_u64(value: int) -> bytes:
     return struct.pack("<Q", value)
 
