@@ -515,6 +515,28 @@ def test_the_totals_saved_at_a_weeks_end_stand_in_for_its_trades(tmp_path):
     assert not r.missing and r.balance_end == pytest.approx(489.0)
 
 
+def test_a_weeks_saved_volume_stands_and_the_rest_is_estimated(tmp_path):
+    path = tmp_path / "week_totals.json"
+    path.write_text(json.dumps({"7": {NEW: {"fees": 1.0, "price": 0.25, "funding": 0.0}},
+                                "8": {NEW: {"fees": 4.0, "price": 0.5, "funding": 0.0, "volume": 3_333.0}}}))
+    assert ask(8, path).volume == pytest.approx(3_333.0)
+    assert ask(9, path).volume == pytest.approx(6_000.0), "week 9's is its own"
+    whole = weekly.build_summary("https://api", [[NEW]], [8, 9], get_json=get_json, saved_in=str(path),
+                                 post=lifetime_post(START - 30 * DAY)).whole
+    assert whole.volume == pytest.approx(9_333.0)
+
+
+def test_the_weeks_volume_is_saved_with_its_totals(tmp_path):
+    path = tmp_path / "week_totals.json"
+    path.write_text(json.dumps({"8": {NEW: {"fees": 4.0, "price": 0.5, "funding": 0.0}}}))
+    later = [fill(NEW, True, 1.0, 100.0, -0.5, END + DAY, 3)]
+    weekly.keep_totals("https://api", [[NEW]], 9, str(path), get_json=get_json,
+                       post=lifetime_post(START - 30 * DAY, later))
+    # $2,000 of it read, for $2 of its $5.50 of fees; the rest at the rate of
+    # every trade read, $2,100 for $2.50. The $100 after the week is not its own.
+    assert weekly.load_totals(str(path))[9][NEW]["volume"] == pytest.approx(2_000 + 3.5 * 840)
+
+
 def test_the_totals_are_saved_as_they_were_at_the_weeks_end(tmp_path):
     path = tmp_path / "week_totals.json"
     later = [fill(NEW, True, 1.0, 200.5, -0.5, END + DAY, 3)]

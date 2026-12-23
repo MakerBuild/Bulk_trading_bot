@@ -272,7 +272,8 @@ class History:
     # transfer history was read.
     cut_short: set[str] = field(default_factory=set)
     opened: dict[str, float | None] = field(default_factory=dict)
-    # week -> account -> its lifetime totals when that week ended.
+    # week -> account -> its lifetime totals when that week ended, and, as
+    # "volume", what it traded in that week alone (the exchange keeps no total).
     saved: dict[int, dict[str, dict[str, float]]] = field(default_factory=dict)
 
     @property
@@ -367,7 +368,7 @@ def _span(history: History, first: int, last: int) -> WeekReport:
                 report.fees += cost["fees"]
                 report.price += cost["price"]
                 report.funding += cost["funding"]
-                report.volume += _volume_estimate(inside, fills, user, cost["fees"])
+                report.volume += _volume(history, user, account, fills, funding, first, last, cost["fees"])
                 # Fees and spread are exact; the volume is worked out, shown as "~".
                 report.volume_estimated = True
                 continue
@@ -471,6 +472,28 @@ def _totals_at(
     return history.saved.get(week, {}).get(user)
 
 
+def _volume(
+    history: History, user: str, account: dict, fills: list[dict], funding: list[dict],
+    first: int, last: int, fees: float,
+) -> float:
+    """What the account traded in weeks `first` to `last`, `fees` paid in all.
+
+    A week whose volume was saved counts as saved: that was worked out while
+    more of its trades could be read. The rest is estimated.
+    """
+    volume = 0.0
+    inside = _between(fills, week_window(first)[0].timestamp(), _ended(last))
+    for week in range(first, last + 1):
+        saved = history.saved.get(week, {}).get(user, {})
+        before = _totals_at(history, user, account, fills, funding, week - 1)
+        if "volume" not in saved or before is None:
+            continue
+        volume += saved["volume"]
+        fees -= saved["fees"] - before["fees"]
+        inside = [row for row in inside if not _ended(week - 1) <= (_when(row) or 0.0) <= _ended(week)]
+    return volume + _volume_estimate(inside, fills, user, fees)
+
+
 def _volume_estimate(inside: list[dict], fills: list[dict], user: str, fees: float) -> float:
     """The week's trades that were read, plus the ones that were not: the rest
     of the week's fees, at the fee rate of every trade read."""
@@ -508,7 +531,11 @@ def load_totals(path: str | None) -> dict[int, dict[str, dict[str, float]]]:
     try:
         with open(path, encoding="utf-8") as handle:
             return {
-                int(week): {user: {name: float(row[name]) for name in COSTS} for user, row in rows.items()}
+                int(week): {
+                    user: {name: float(row[name]) for name in (*COSTS, "volume")
+                           if name in COSTS or name in row}
+                    for user, row in rows.items()
+                }
                 for week, rows in json.load(handle).items()
             }
     except FileNotFoundError:
@@ -527,7 +554,8 @@ def keep_totals(
     post: Post | None = None,
     get_json: GetJson = _default_get,
 ) -> None:
-    """Save every account's lifetime totals as they were when `week` ended.
+    """Save every account's lifetime totals as they were when `week` ended, and
+    the volume it traded in that week.
 
     Worth doing soon after: it needs every trade since then to still be
     returned. An account for which that is no longer so is left out.
@@ -536,12 +564,18 @@ def keep_totals(
     wanted = [list(tree) for tree in trees if any(user not in have for user in tree)]
     if not wanted:
         return
-    history = read_history(base_url, wanted, _ended(week), post=post, get_json=get_json)
+    history = read_history(base_url, wanted, _ended(week - 1), post=post, get_json=get_json,
+                           saved=load_totals(path))
     found = {}
     for user, _kin, account, fills, funding, _activity in history.per_account:
         totals = _totals_at(history, user, account, fills, funding, week)
-        if totals is not None:
-            found[user] = totals
+        if totals is None:
+            continue
+        found[user] = totals
+        before = _totals_at(history, user, account, fills, funding, week - 1)
+        if before is not None:
+            totals["volume"] = _volume(history, user, account, fills, funding, week, week,
+                                       totals["fees"] - before["fees"])
     with _saving:
         saved = load_totals(path)
         # What was saved first stands: it was read closest to the week's end.
