@@ -20,12 +20,22 @@ The same week's points are read from the AURA indexer per master: the
 payout. A sub-account's trading is credited to its master.
 
 Both are read from public, unsigned endpoints. Nothing here signs or trades.
+
+The exchange returns only each account's latest few thousand trades, so within
+days a busy account's week can no longer be worked back. Its own lifetime
+totals (`_lifetime`) still hold, so the bot saves what they were at each week's
+end (`keep_totals`) while the trades since then can still be read: the
+difference between two of those is a week, with or without its trades. A week
+with neither is reported as not known, never as a figure.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
+import os
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +66,7 @@ ALL_WEEKS_PAGES = 400
 PAGE_ROWS = 1000
 # Below this a difference between two dollar sums is rounding.
 CENT = 0.01
+COSTS = ("fees", "price", "funding")
 
 Post = Callable[[dict], Any]
 GetJson = Callable[[str], Any]
@@ -92,9 +103,19 @@ class WeekReport:
     # master pubkey -> {category: points} for this week.
     points: dict[str, dict[str, float]] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
+    # False when some account's balance at that end cannot be told.
+    start_known: bool = True
+    end_known: bool = True
+    # Accounts whose trades in the week cannot all be read, with no totals to
+    # stand in for them. Fees and volume are then a lower bound, and `price` is
+    # nothing at all: each account's trades begin at a moment of its own, so
+    # half of a hedge is in it without the other half.
+    missing: list[str] = field(default_factory=list)
 
     @property
     def spent(self) -> float:
+        if self.missing:
+            return self.fees + self.funding
         return self.balance_start + self.external_net - self.balance_end
 
     @property
@@ -251,6 +272,8 @@ class History:
     # transfer history was read.
     cut_short: set[str] = field(default_factory=set)
     opened: dict[str, float | None] = field(default_factory=dict)
+    # week -> account -> its lifetime totals when that week ended.
+    saved: dict[int, dict[str, dict[str, float]]] = field(default_factory=dict)
 
     @property
     def everyone(self) -> set[str]:
@@ -266,24 +289,25 @@ def read_history(
     get_json: GetJson = _default_get,
     indexer_url: str = INDEXER_URL,
     max_pages: int = MAX_PAGES,
+    saved: dict[int, dict[str, dict[str, float]]] | None = None,
 ) -> History:
     """Every account's trades, funding and transfers from `since`, prices, AURA."""
     post = post or _default_post(base_url)
-    history = History(since=since, trees=[list(tree) for tree in trees])
+    history = History(since=since, trees=[list(tree) for tree in trees], saved=saved or {})
     symbols: set[str] = set()
     for tree in trees:
         kin = set(tree)
         for user in tree:
             account = wire.unwrap_full_account(post({"type": "fullAccount", "user": user}))
-            fills, full_fills, reached = _read_rows(post, "fills", user, since, max_pages)
+            fills, _full, reached = _read_rows(post, "fills", user, since, max_pages)
             funding, full_funding = rows_since(post, "fundingHistory", user, since, max_pages)
             # From the very first, which is short (transfers only): the oldest
             # row says when the account was opened.
             activity, full_activity = rows_since(post, "activityHistory", user, 0.0, max_pages)
             history.opened[user] = _opened(activity) if full_activity else None
-            if full_fills and not reached:
+            if not reached:
                 history.cut_short.add(user)
-            if not (full_fills and full_funding and full_activity):
+            if not (full_funding and full_activity):
                 history.caveats.append(
                     f"{user[:6]}: history longer than this report reads -- figures are a lower bound"
                 )
@@ -308,87 +332,103 @@ def read_history(
 
 def week_from(history: History, week: int) -> WeekReport:
     """One week's spend and points, worked out of `history`."""
-    start, end = week_window(week)
+    report = _span(history, week, week)
+    for master, categories in history.categories.items():
+        if categories is not None:
+            report.points[master] = week_points(categories, week)
+    return report
+
+
+def _span(history: History, first: int, last: int) -> WeekReport:
+    """What weeks `first` to `last` cost, as one stretch. Without the points."""
+    start, end = week_window(first)[0], week_window(last)[1]
     t0, t1 = start.timestamp(), end.timestamp()
-    report = WeekReport(week=week, start=start, end=end)
+    report = WeekReport(week=last, start=start, end=end)
     everyone = history.everyone
     report.accounts = len(everyone)
     report.caveats = list(history.caveats)
     prices = history.prices
 
-    # An account opened inside the week whose trades the exchange cut short:
-    # its own lifetime totals, less what came after the week, are the week's.
-    whole = {user for user, _kin, account, fills, _funding, _activity in history.per_account
-             if _opened_inside(history, user, account, fills, t0, t1)}
-
     seen: set = set()
+    # The price result alone: cash in minus cash out on the trades, plus what
+    # they left open, valued now. A cost is positive here.
+    price = Realised()
     for user, kin, account, fills, funding, activity in history.per_account:
-        if user in whole:
-            life = _lifetime(account)
-            later = _own_fees(_after(fills, t1), user)
-            report.fees += life["fees"] + later.fees_usd
-            report.funding += life["funding"] + sum(
-                float(r.get("payment") or 0.0) for r in _after(funding, t1))
-            report.volume += _volume_estimate(fills, user, life["fees"]) - later.volume_usd
-            # Fees and spread are exact; the volume is worked out, shown as "~".
-            report.volume_estimated = True
-        else:
-            _note_if_cut_short(report, history, user, account, fills, t0)
         for row in _between(activity, t0, t1):
             other = row.get("from") if row.get("to") == user else row.get("to")
             if other not in everyone:
                 report.external_net += _transfers([row], user)
-        if user in whole:
-            continue
         inside = _between(fills, t0, t1)
+        if not _reads_back_to(history, user, account, fills, t0):
+            before = _totals_at(history, user, account, fills, funding, first - 1)
+            after = _totals_at(history, user, account, fills, funding, last)
+            if before is not None and after is not None:
+                cost = {name: after[name] - before[name] for name in COSTS}
+                report.fees += cost["fees"]
+                report.price += cost["price"]
+                report.funding += cost["funding"]
+                report.volume += _volume_estimate(inside, fills, user, cost["fees"])
+                # Fees and spread are exact; the volume is worked out, shown as "~".
+                report.volume_estimated = True
+                continue
+            report.missing.append(user)
         week_fills = Realised.from_fills(inside, kin, seen, user=user)
         report.fees += -week_fills.fees_usd
         report.volume += week_fills.volume_usd
         report.funding += -sum(float(r.get("payment") or 0.0) for r in _between(funding, t0, t1))
+        price = price + Realised.from_fills(inside, kin, user=user)
+    report.price += -price.price_result_usd(prices)
 
-    open_at: dict[str, float] = {}
-    for user, kin, account, fills, funding, activity in history.per_account:
-        now = _equity(account)
-        for label, moment in (("start", t0), ("end", t1)):
-            if user in whole and label == "start":
-                continue  # opened inside the week: nothing at its start
-            later = Realised.from_fills(_after(fills, moment), kin, user=user)
-            moved = (
-                later.fees_usd
-                + later.price_result_usd(prices)
-                + sum(float(r.get("payment") or 0.0) for r in _after(funding, moment))
-                + _transfers(_after(activity, moment), user)
+    report.balance_start, report.start_known, held_start = _balance_at(history, first - 1)
+    report.balance_end, report.end_known, held_end = _balance_at(history, last)
+    for moment, net in (("start", held_start), ("end", held_end)):
+        if net is not None:
+            report.caveats.append(
+                f"positions were open at the week's {moment} (net ${net:,.2f}); valued at today's price"
             )
-            if label == "start":
-                report.balance_start += now - moved
-            else:
-                report.balance_end += now - moved
+    if report.missing:
+        report.caveats.append(_missing_note(history, report.missing))
+    return report
+
+
+def _ended(week: int) -> float:
+    """When `week` ended. Week 0 is the moment week 1 began."""
+    return week_window(week)[1].timestamp()
+
+
+def _balance_at(history: History, week: int) -> tuple[float, bool, float | None]:
+    """Every account's balance when `week` ended: (total, known, open positions).
+
+    Worked back from today's. The open positions' net value is None when there
+    were none, or when some account's trades since then cannot all be read.
+    """
+    moment = _ended(week)
+    total, known, traced = 0.0, True, True
+    held_usd: float | None = None
+    for user, kin, account, fills, funding, activity in history.per_account:
+        moved = _transfers(_after(activity, moment), user)
+        if _reads_back_to(history, user, account, fills, moment):
+            later = Realised.from_fills(_after(fills, moment), kin, user=user)
+            moved += (
+                later.fees_usd
+                + later.price_result_usd(history.prices)
+                + sum(float(r.get("payment") or 0.0) for r in _after(funding, moment))
+            )
             for symbol, base in later.base_by_symbol.items():
                 held = _held(account, symbol) - base
-                if abs(held) * prices.get(symbol, 0.0) >= 1.0:
-                    open_at[label] = open_at.get(label, 0.0) + held * prices.get(symbol, 0.0)
-
-    # Inside the week, the price result alone: cash in minus cash out on the
-    # trades, plus what they left open, valued now. A cost is positive here.
-    week_price = Realised()
-    for user, kin, account, fills, _funding, _activity in history.per_account:
-        if user in whole:
-            later = _own_fees(_after(fills, t1), user)
-            report.price += _lifetime(account)["price"] + later.price_result_usd(prices)
+                price = history.prices.get(symbol, 0.0)
+                if abs(held) * price >= 1.0:
+                    held_usd = (held_usd or 0.0) + held * price
         else:
-            week_price = week_price + Realised.from_fills(_between(fills, t0, t1), kin, user=user)
-    report.price += -week_price.price_result_usd(prices)
-
-    for label, net in open_at.items():
-        moment = "start" if label == "start" else "end"
-        report.caveats.append(
-            f"positions were open at the week's {moment} (net ${net:,.2f}); valued at today's price"
-        )
-
-    for master, categories in history.categories.items():
-        if categories is not None:
-            report.points[master] = week_points(categories, week)
-    return report
+            traced = False
+            then = _totals_at(history, user, account, fills, funding, week)
+            if then is None:
+                known = False
+                continue
+            now = _lifetime(account)
+            moved -= sum(now[name] - then[name] for name in COSTS)
+        total += _equity(account) - moved
+    return total, known, held_usd if traced else None
 
 
 def _own_fees(fills: list[dict], user: str) -> Realised:
@@ -399,46 +439,118 @@ def _oldest(fills: list[dict]) -> float:
     return min(t for t in (_when(row) for row in fills) if t is not None)
 
 
-def _opened_inside(
-    history: History, user: str, account: dict, fills: list[dict], t0: float, t1: float
+def _reads_back_to(
+    history: History, user: str, account: dict, fills: list[dict], moment: float
 ) -> bool:
-    """The account was opened inside [t0, t1] and its trades did not all come
-    back, but every one after t1 did. Its lifetime totals less those later
-    trades are then exactly the week's, where the trades read would fall short."""
+    """Every trade of this account after `moment` came back."""
+    if user not in history.cut_short:
+        return True
+    if fills and _oldest(fills) <= moment:
+        return True
+    # Every fee it ever paid is in the trades read: there are no older ones.
+    return _lifetime(account)["fees"] - -_own_fees(fills, user).fees_usd <= CENT
+
+
+def _totals_at(
+    history: History, user: str, account: dict, fills: list[dict], funding: list[dict], week: int
+) -> dict[str, float] | None:
+    """The account's lifetime totals when `week` ended; None if they cannot be told."""
+    moment = _ended(week)
+    if _reads_back_to(history, user, account, fills, moment):
+        now = _lifetime(account)
+        later = _own_fees(_after(fills, moment), user)
+        return {
+            "fees": now["fees"] + later.fees_usd,
+            "price": now["price"] + later.price_result_usd(history.prices),
+            "funding": now["funding"] + sum(
+                float(r.get("payment") or 0.0) for r in _after(funding, moment)),
+        }
     opened = history.opened.get(user)
-    if user not in history.cut_short or opened is None or not fills:
-        return False
-    if opened < t0 or _oldest(fills) > t1:
-        return False
-    return _lifetime(account)["fees"] - -_own_fees(fills, user).fees_usd > CENT
+    if opened is not None and opened >= moment:
+        return dict.fromkeys(COSTS, 0.0)
+    return history.saved.get(week, {}).get(user)
 
 
-def _volume_estimate(fills: list[dict], user: str, lifetime_fees: float) -> float:
-    """The trades read, plus the ones the exchange no longer returns: their
-    fees, at the fee rate of the trades read."""
-    read = _own_fees(fills, user)
-    paid = -read.fees_usd
-    if paid <= CENT or read.volume_usd <= 0:
+def _volume_estimate(inside: list[dict], fills: list[dict], user: str, fees: float) -> float:
+    """The week's trades that were read, plus the ones that were not: the rest
+    of the week's fees, at the fee rate of every trade read."""
+    read, every = _own_fees(inside, user), _own_fees(fills, user)
+    if -every.fees_usd <= CENT:
         return read.volume_usd
-    return read.volume_usd * max(lifetime_fees, paid) / paid
+    unread = max(0.0, fees - -read.fees_usd)
+    return read.volume_usd + unread * every.volume_usd / -every.fees_usd
 
 
-def _note_if_cut_short(
-    report: WeekReport, history: History, user: str, account: dict, fills: list[dict], t0: float
-) -> None:
-    """Say so when trades inside the week may be missing from what came back."""
-    if user not in history.cut_short or not fills:
-        return
-    if _lifetime(account)["fees"] - -_own_fees(fills, user).fees_usd <= CENT:
-        return  # every fee the account ever paid is in the trades read
-    oldest = _oldest(fills)
-    if oldest <= t0:
-        return
-    report.caveats.append(
-        f"{user[:6]}: the exchange returned its trades only from "
-        f"{dt.datetime.fromtimestamp(oldest, UTC):%b %d %H:%M} UTC (it keeps each account's "
-        "latest few thousand) -- figures are a lower bound"
+def _missing_note(history: History, users: list[str]) -> str:
+    oldest = [_oldest(fills) for user, _kin, _account, fills, *_ in history.per_account
+              if user in users and fills]
+    since = f" before {dt.datetime.fromtimestamp(max(oldest), UTC):%b %d %H:%M} UTC" if oldest else ""
+    return (
+        f"the exchange no longer returns the trades of {', '.join(u[:6] for u in users)}{since} "
+        "(it keeps each account's latest few thousand), and their totals were not saved then"
     )
+
+
+# -- each week's end, saved ----------------------------------------------------
+
+_saving = threading.Lock()
+
+
+def totals_path(config: Any) -> str | None:
+    """Where the accounts' totals at each week's end are kept: beside the state file."""
+    state_file = getattr(config, "state_file", None)
+    return os.path.join(os.path.dirname(state_file) or ".", "week_totals.json") if state_file else None
+
+
+def load_totals(path: str | None) -> dict[int, dict[str, dict[str, float]]]:
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return {
+                int(week): {user: {name: float(row[name]) for name in COSTS} for user, row in rows.items()}
+                for week, rows in json.load(handle).items()
+            }
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log.warning("weekly report: %s unreadable (%s)", path, describe(exc))
+        return {}
+
+
+def keep_totals(
+    base_url: str,
+    trees: Sequence[Sequence[str]],
+    week: int,
+    path: str,
+    *,
+    post: Post | None = None,
+    get_json: GetJson = _default_get,
+) -> None:
+    """Save every account's lifetime totals as they were when `week` ended.
+
+    Worth doing soon after: it needs every trade since then to still be
+    returned. An account for which that is no longer so is left out.
+    """
+    have = load_totals(path).get(week, {})
+    wanted = [list(tree) for tree in trees if any(user not in have for user in tree)]
+    if not wanted:
+        return
+    history = read_history(base_url, wanted, _ended(week), post=post, get_json=get_json)
+    found = {}
+    for user, _kin, account, fills, funding, _activity in history.per_account:
+        totals = _totals_at(history, user, account, fills, funding, week)
+        if totals is not None:
+            found[user] = totals
+    with _saving:
+        saved = load_totals(path)
+        # What was saved first stands: it was read closest to the week's end.
+        saved[week] = {**found, **saved.get(week, {})}
+        temp = f"{path}.tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(saved, handle)
+        os.replace(temp, path)
+    log.info("weekly report: saved the totals of %d account(s) at the end of week %d", len(found), week)
 
 
 def build_report(
@@ -449,17 +561,42 @@ def build_report(
     post: Post | None = None,
     get_json: GetJson = _default_get,
     indexer_url: str = INDEXER_URL,
+    saved_in: str | None = None,
 ) -> WeekReport:
-    """Read one week's spend and points. `trees`: each master's accounts, master first."""
+    """Read one week's spend and points. `trees`: each master's accounts, master
+    first. `saved_in`: the file `keep_totals` writes."""
     start, _end = week_window(week)
     history = read_history(
-        base_url, trees, start.timestamp(),
-        post=post, get_json=get_json, indexer_url=indexer_url,
+        base_url, trees, start.timestamp(), post=post, get_json=get_json,
+        indexer_url=indexer_url, saved=load_totals(saved_in),
     )
     return week_from(history, week)
 
 
-def build_reports(
+@dataclass
+class Summary:
+    """Every week, and what they cost together, for the average across them.
+
+    The total is worked out over the whole stretch, not added up from the
+    weeks: an account's lifetime totals can tell what it all cost even where
+    they cannot tell which week it was spent in.
+    """
+
+    reports: list[WeekReport]
+    whole: WeekReport
+
+    @property
+    def active(self) -> list[WeekReport]:
+        """The weeks something happened in, or may have: volume traded, AURA
+        paid, or trades that can no longer be read."""
+        return [r for r in self.reports if r.volume > 0 or r.total_points > 0 or r.missing]
+
+    @property
+    def points(self) -> float:
+        return sum(report.total_points for report in self.reports)
+
+
+def build_summary(
     base_url: str,
     trees: Sequence[Sequence[str]],
     weeks: Sequence[int],
@@ -467,37 +604,16 @@ def build_reports(
     post: Post | None = None,
     get_json: GetJson = _default_get,
     indexer_url: str = INDEXER_URL,
-) -> list[WeekReport]:
-    """Every week of `weeks`, from one read of the history since the first."""
-    start, _end = week_window(min(weeks))
+    saved_in: str | None = None,
+) -> Summary:
+    """Every week from the first to the last of `weeks`, from one read of the history."""
+    first, last = min(weeks), max(weeks)
     history = read_history(
-        base_url, trees, start.timestamp(),
-        post=post, get_json=get_json, indexer_url=indexer_url, max_pages=ALL_WEEKS_PAGES,
+        base_url, trees, week_window(first)[0].timestamp(), post=post, get_json=get_json,
+        indexer_url=indexer_url, max_pages=ALL_WEEKS_PAGES, saved=load_totals(saved_in),
     )
-    return [week_from(history, week) for week in sorted(weeks)]
-
-
-@dataclass
-class Summary:
-    """Every week's figures added up, for the average cost across them."""
-
-    reports: list[WeekReport]
-
-    @property
-    def active(self) -> list[WeekReport]:
-        """The weeks something happened in: volume traded or AURA paid."""
-        return [r for r in self.reports if r.volume > 0 or r.total_points > 0]
-
-    def total(self, name: str) -> float:
-        return sum(getattr(report, name) for report in self.reports)
-
-    @property
-    def spent(self) -> float:
-        return sum(report.spent for report in self.reports)
-
-    @property
-    def points(self) -> float:
-        return sum(report.total_points for report in self.reports)
+    return Summary([week_from(history, week) for week in range(first, last + 1)],
+                   _span(history, first, last))
 
 
 def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str]:
@@ -506,28 +622,27 @@ def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str
     `now` falls inside the last week when it is the week in progress (the
     all-time figure): the header then ends at "now", not at a date to come.
     """
-    reports = summary.reports
-    if not reports:
-        return ["No finished week yet."]
+    reports, whole = summary.reports, summary.whole
     first, last = reports[0], reports[-1]
     active = summary.active
-    spent, volume, points = summary.spent, summary.total("volume"), summary.points
+    spent, volume, points = whole.spent, whole.volume, summary.points
+    at_least = "at least " if whole.missing else ""
     until = "now" if now is not None and now < last.end else f"{last.end:%b %d} UTC"
     lines = [
         f"Weeks {first.week}-{last.week}: {first.start:%b %d} -> {until}, "
         f"{len(active)} with trading or AURA",
-        f"Spent     ${spent:,.2f}",
-        f"  fees ${_money(summary.total('fees'))} + spread/slippage "
-        f"${_money(summary.total('price'))} + funding ${_money(summary.total('funding'))}",
+        f"Spent     {at_least}${spent:,.2f}",
+        _costs(whole),
     ]
     if volume:
         bps = spent / volume * 1e4
-        about = "~" if any(r.volume_estimated for r in reports) else ""
-        lines.append(f"Volume    {about}${volume:,.0f}  ({bps:.2f} bps, ${spent / volume * 1e6:,.0f} per $1M)")
+        about = at_least or ("~" if whole.volume_estimated else "")
+        rate = "" if whole.missing else f"  ({bps:.2f} bps, ${spent / volume * 1e6:,.0f} per $1M)"
+        lines.append(f"Volume    {about}${volume:,.0f}{rate}")
     else:
         lines.append("Volume    $0")
     lines.append(f"AURA      {points:,.0f}")
-    if points > 0 and spent > 0:
+    if points > 0 and spent > 0 and not whole.missing:
         lines.append(f"Cost      ${spent / points:,.4f} per AURA, {points / spent:,.1f} AURA per $1")
     if active:
         lines.append(
@@ -537,6 +652,10 @@ def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str
         lines.append("")
         lines.append("Week   spent      volume       bps   AURA     $/AURA")
         for report in reversed(active):
+            if report.missing:
+                lines.append(f"{report.week:>4}  {'?':>8}  {'?':>11}  {'?':>5}  "
+                             f"{report.total_points:>6,.0f}  {'?':>8}")
+                continue
             bps = f"{report.spent / report.volume * 1e4:5.2f}" if report.volume else "    -"
             per = (f"{report.spent / report.total_points:8.4f}"
                    if report.total_points > 0 and report.spent > 0 else "       -")
@@ -544,8 +663,10 @@ def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str
                 f"{report.week:>4}  {report.spent:>8,.2f}  {report.volume:>11,.0f}  {bps}  "
                 f"{report.total_points:>6,.0f}  {per}"
             )
-    caveats = list(dict.fromkeys(c for r in reports for c in r.caveats if "positions were open" not in c))
-    lines += [f"! {caveat}" for caveat in caveats]
+    if any(report.missing for report in active):
+        lines.append("? = the exchange no longer returns all of that week's trades"
+                     + ("" if whole.missing else "; the totals above include them"))
+    lines += [f"! {caveat}" for caveat in whole.caveats if "positions were open" not in caveat]
     return lines
 
 
@@ -591,6 +712,15 @@ def _money(value: float) -> str:
     return f"{round(value, 2) + 0.0:,.2f}"
 
 
+def _balance(value: float, known: bool) -> str:
+    return f"${_money(value)}" if known else "not known"
+
+
+def _costs(report: WeekReport) -> str:
+    price = "not known" if report.missing else f"${_money(report.price)}"
+    return f"  fees ${_money(report.fees)} + spread/slippage {price} + funding ${_money(report.funding)}"
+
+
 def render(
     report: WeekReport, names: dict[str, str] | None = None, now: dt.datetime | None = None
 ) -> list[str]:
@@ -601,20 +731,25 @@ def render(
     until = "UTC -> now" if running else f"-> {report.end:%b %d %H:%M} UTC"
     lines = [
         f"Week {report.week}: {report.start:%b %d %H:%M} {until}",
-        f"Balance   ${report.balance_start:,.2f} -> ${report.balance_end:,.2f}  ({report.accounts} accounts)",
+        f"Balance   {_balance(report.balance_start, report.start_known)} -> "
+        f"{_balance(report.balance_end, report.end_known)}  ({report.accounts} accounts)",
     ]
     if abs(report.external_net) >= 0.01:
         lines.append(f"In/out    {'+' if report.external_net >= 0 else '-'}${abs(report.external_net):,.2f}"
                      "  (from/to wallets outside these accounts)")
-    lines.append(f"Spent     ${report.spent:,.2f}")
-    lines.append(f"  fees ${_money(report.fees)} + spread/slippage ${_money(report.price)}"
-                 f" + funding ${_money(report.funding)}")
-    if report.volume:
-        bps = report.spent / report.volume * 1e4
-        about = "~" if report.volume_estimated else ""
-        lines.append(f"Volume    {about}${report.volume:,.0f}  ({bps:.2f} bps, {bps / 100:.4f}%)")
+    if report.missing and not report.volume:
+        lines += ["Spent     not known", "Volume    not known"]
     else:
-        lines.append("Volume    $0")
+        at_least = "at least " if report.missing else ""
+        lines.append(f"Spent     {at_least}${report.spent:,.2f}")
+        lines.append(_costs(report))
+        if report.volume:
+            bps = report.spent / report.volume * 1e4
+            about = at_least or ("~" if report.volume_estimated else "")
+            rate = "" if report.missing else f"  ({bps:.2f} bps, {bps / 100:.4f}%)"
+            lines.append(f"Volume    {about}${report.volume:,.0f}{rate}")
+        else:
+            lines.append("Volume    $0")
     if report.points and not running:  # a week's AURA is paid when it ends
         each = ", ".join(
             f"{names.get(master, master[:6])} {sum(cats.values()):,.0f}"
@@ -627,7 +762,7 @@ def render(
                 kinds[name] = kinds.get(name, 0.0) + value
         if kinds:
             lines.append("  " + ", ".join(f"{name} {value:,.0f}" for name, value in sorted(kinds.items())))
-        if report.total_points > 0 and report.spent > 0:
+        if report.total_points > 0 and report.spent > 0 and not report.missing:
             lines.append(f"Cost      ${report.spent / report.total_points:,.4f} per AURA,"
                          f" {report.total_points / report.spent:,.1f} AURA per $1")
     lines += [f"! {caveat}" for caveat in report.caveats]

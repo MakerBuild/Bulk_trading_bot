@@ -2447,11 +2447,12 @@ def _weekly_report(config: Config) -> None:
         print(f"  reading every account's history since {weekly.week_window(1)[0]:%b %d} "
               "-- this takes a few minutes...")
         trees = _trees(config)
-        reports = weekly.build_reports(
-            config.http_url, [list(t.accounts) for t in trees], list(range(1, latest + 1))
+        summary = weekly.build_summary(
+            config.http_url, [list(t.accounts) for t in trees], list(range(1, latest + 1)),
+            saved_in=weekly.totals_path(config),
         )
         print("\n  Average cost, all weeks")
-        for line in weekly.render_summary(weekly.Summary(reports)):
+        for line in weekly.render_summary(summary):
             print(f"  {line}")
         _pause()
         return
@@ -2462,7 +2463,8 @@ def _weekly_report(config: Config) -> None:
     week = int(answer) if answer else latest
     print("  reading every account's history -- this takes up to a minute...")
     trees = _trees(config)
-    report = weekly.build_report(config.http_url, [list(t.accounts) for t in trees], week)
+    report = weekly.build_report(config.http_url, [list(t.accounts) for t in trees], week,
+                                 saved_in=weekly.totals_path(config))
     names = {tree.accounts[0]: f"M{tree.index}" for tree in trees}
     print(f"\n  Week {week}")
     for line in weekly.render(report, names):

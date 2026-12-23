@@ -318,12 +318,12 @@ async def test_switched_off_nothing_is_sent(tmp_path):
 
 
 def all_weeks(weeks=(7, 8, 9, 10)):
-    return weekly.build_reports("https://api", [[M1, S1], [M2]], list(weeks),
+    return weekly.build_summary("https://api", [[M1, S1], [M2]], list(weeks),
                                 post=post, get_json=get_json)
 
 
 def test_each_week_from_one_read_matches_its_own_report():
-    reports = {r.week: r for r in all_weeks()}
+    reports = {r.week: r for r in all_weeks().reports}
     alone = report()
     together = reports[9]
     assert together.spent == pytest.approx(alone.spent)
@@ -341,15 +341,15 @@ def test_history_is_read_once_for_every_week():
         reads.append(body["type"])
         return post(body)
 
-    weekly.build_reports("https://api", [[M1, S1], [M2]], [7, 8, 9, 10],
+    weekly.build_summary("https://api", [[M1, S1], [M2]], [7, 8, 9, 10],
                          post=counting, get_json=get_json)
     assert reads.count("fills") == 3, "once per account, not once per week"
 
 
 def test_the_summary_adds_every_week_up():
-    reports = all_weeks()
-    summary = weekly.Summary(reports)
-    assert summary.spent == pytest.approx(sum(r.spent for r in reports))
+    summary = all_weeks()
+    reports = summary.reports
+    assert summary.whole.spent == pytest.approx(sum(r.spent for r in reports))
     assert summary.points == pytest.approx(sum(r.total_points for r in reports))
     assert [r.week for r in summary.active] == [8, 9, 10], "week 7 traded nothing, paid nothing"
     lines = "\n".join(weekly.render_summary(summary))
@@ -360,8 +360,8 @@ def test_the_summary_adds_every_week_up():
 
 
 def test_a_quiet_week_is_left_out_of_the_average():
-    quiet = weekly.WeekReport(week=1, start=START, end=END)
-    summary = weekly.Summary([quiet, *all_weeks((9,))])
+    summary = all_weeks((9,))
+    summary.reports.insert(0, weekly.WeekReport(week=1, start=START, end=END))
     assert [r.week for r in summary.active] == [9]
     assert "1 with trading or AURA" in "\n".join(weekly.render_summary(summary))
 
@@ -475,20 +475,119 @@ def test_trades_after_the_week_are_taken_off_its_totals():
 
 def test_an_older_account_cut_short_is_flagged_a_lower_bound():
     r = cut_report(START - 30 * DAY)
-    assert r.fees == pytest.approx(2.0)
-    assert any("lower bound" in c for c in r.caveats)
+    assert r.fees == pytest.approx(2.0) and r.missing == [NEW]
+    lines = "\n".join(weekly.render(r))
+    # The end is known, every trade since then being read; the start is not.
+    assert "Balance   not known -> $489.00" in lines
+    assert "Spent     at least $2.00" in lines and "Volume    at least $2,000" in lines
+    assert "no longer returns the trades of Nnnn33 before Nov 03 13:00 UTC" in lines
+    # Hedged accounts are cut at different moments: a spread out of that is noise.
+    assert "spread/slippage not known" in lines
+    assert "per AURA" not in lines and "bps" not in lines, "a rate out of half the spend is wrong"
+
+
+def test_a_week_with_none_of_its_trades_left_is_not_known_rather_than_free():
+    r = weekly.build_report("https://api", [[NEW]], 8, post=lifetime_post(START - 30 * DAY),
+                            get_json=get_json)
+    lines = weekly.render(r)
+    assert "Balance   not known -> not known  (1 accounts)" in lines
+    assert "Spent     not known" in lines and "Volume    not known" in lines
+    assert not any("$" in line or "per AURA" in line or "positions were open" in line for line in lines)
+
+
+def ask(week, path, opened=START - 30 * DAY):
+    return weekly.build_report("https://api", [[NEW]], week, post=lifetime_post(opened),
+                               get_json=get_json, saved_in=str(path))
+
+
+def test_the_totals_saved_at_a_weeks_end_stand_in_for_its_trades(tmp_path):
+    path = tmp_path / "week_totals.json"
+    path.write_text(json.dumps({"7": {NEW: {"fees": 1.0, "price": 0.25, "funding": 0.0}},
+                                "8": {NEW: {"fees": 4.0, "price": 0.5, "funding": 0.0}}}))
+    # Week 8: both ends saved, not one of its trades left.
+    r = ask(8, path)
+    assert (r.fees, r.price, r.spent) == pytest.approx((3.0, 0.25, 3.25))
+    assert r.volume == pytest.approx(3_000.0) and r.volume_estimated and not r.caveats
+    assert (r.balance_start, r.balance_end) == pytest.approx((498.75, 495.5))
+    # Week 9: its start saved, its end worked back from today.
+    r = ask(9, path)
+    assert (r.fees, r.price, r.spent) == pytest.approx((6.0, 0.5, 6.5))
+    assert not r.missing and r.balance_end == pytest.approx(489.0)
+
+
+def test_the_totals_are_saved_as_they_were_at_the_weeks_end(tmp_path):
+    path = tmp_path / "week_totals.json"
+    later = [fill(NEW, True, 1.0, 200.5, -0.5, END + DAY, 3)]
+
+    def keep(week, answer):
+        weekly.keep_totals("https://api", [[NEW]], week, str(path), post=answer, get_json=get_json)
+
+    keep(9, lifetime_post(START - 30 * DAY, later))
+    saved = weekly.load_totals(str(path))[9][NEW]
+    # Bought at 200.5 after the end, worth 200 now: that half dollar is not week 9's.
+    assert saved == pytest.approx({"fees": 9.5, "price": 0.5, "funding": 0.0})
+    keep(9, None)  # already there: not read again
+    # Too late for week 8: its later trades are partly gone, so nothing is made up.
+    keep(8, lifetime_post(START - 30 * DAY))
+    assert weekly.load_totals(str(path)) == {8: {}, 9: {NEW: saved}}
+
+
+@pytest.mark.parametrize("text", ["", "[]", '{"8": {"Nnnn3333": {"fees": 1}}}', '{"x": {}}'])
+def test_a_damaged_totals_file_is_as_good_as_none(tmp_path, text):
+    path = tmp_path / "week_totals.json"
+    path.write_text(text)
+    assert weekly.load_totals(str(path)) == {}
+    assert ask(9, path).missing == [NEW]
+
+
+def test_the_all_weeks_total_holds_where_a_week_does_not():
+    summary = weekly.build_summary("https://api", [[NEW]], [7, 8, 9], get_json=get_json,
+                                   post=lifetime_post(START - 10 * DAY))
+    assert [bool(r.missing) for r in summary.reports] == [True, True, True]
+    assert summary.whole.spent == pytest.approx(11.0) and not summary.whole.missing
+    lines = "\n".join(weekly.render_summary(summary))
+    assert "Spent     $11.00" in lines and "Volume    ~$10,000" in lines
+    assert "the totals above include them" in lines and "\n   8         ?" in lines
+
+
+def test_an_all_weeks_total_that_cannot_be_told_is_at_least():
+    summary = weekly.build_summary("https://api", [[NEW]], [8, 9], get_json=get_json,
+                                   post=lifetime_post(START - 30 * DAY))
+    lines = "\n".join(weekly.render_summary(summary))
+    assert "Spent     at least $2.00" in lines and "Volume    at least $2,000\n" in lines
+    assert "include them" not in lines and "Cost " not in lines
+
+
+async def test_each_weeks_totals_are_saved_once_with_the_switch_off(tmp_path):
+    h = Weekly(tmp_path)
+    kept = []
+    h.c.totals_fn = lambda config, trees, week: kept.append((trees, week))
+    await h.c._keep_totals()
+    await h.c._keep_totals()
+    assert kept == [([[M1, S1], [M2]], 9)] and not h.sent
+    h.now_utc += 7 * DAY
+    await h.c._keep_totals()
+    assert [week for _, week in kept] == [9, 10]
+
+
+async def test_totals_that_could_not_be_saved_are_asked_for_again(tmp_path):
+    h = Weekly(tmp_path)
+    h.c.totals_fn = lambda *args: (_ for _ in ()).throw(ConnectionError("down"))
+    with pytest.raises(ConnectionError):
+        await h.c._keep_totals()
+    kept = []
+    h.c.totals_fn = lambda config, trees, week: kept.append(week)
+    await h.c._keep_totals()
+    assert kept == [9]
 
 
 def test_a_whole_history_is_not_flagged():
     r = report()
-    assert not any("lower bound" in c for c in r.caveats) and not r.volume_estimated
+    assert not r.missing and not r.volume_estimated
     assert "Volume    $" in "\n".join(weekly.render(r))
 
 
 def test_the_week_in_progress_ends_the_summary_at_now():
-    reports = all_weeks((9,))
-    inside = reports[-1].start + dt.timedelta(days=2)
-    assert "-> now," in weekly.render_summary(weekly.Summary(reports), now=inside)[0]
-    after = reports[-1].end + dt.timedelta(days=1)
-    assert f"-> {reports[-1].end:%b %d} UTC," in weekly.render_summary(
-        weekly.Summary(reports), now=after)[0]
+    summary = all_weeks((9,))
+    assert "-> now," in weekly.render_summary(summary, now=START + 2 * DAY)[0]
+    assert f"-> {END:%b %d} UTC," in weekly.render_summary(summary, now=END + DAY)[0]

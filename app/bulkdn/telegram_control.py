@@ -364,6 +364,7 @@ class Controller:
         report_fn: Callable | None = None,
         reports_fn: Callable | None = None,
         weekly_path: str | None = None,
+        totals_fn=None,
         utcnow: Callable[[], dt.datetime] | None = None,
     ):
         self.config = config
@@ -392,6 +393,10 @@ class Controller:
         # Every week at once, from one history read: the average cost.
         self.reports_fn = reports_fn
         self.weekly_path = weekly_path
+        # (config, trees, week): saves the accounts' totals as they were at the
+        # week's end, without which a busy week cannot be reported later.
+        self.totals_fn = totals_fn
+        self._totals_kept = 0
         self.utcnow = utcnow or (lambda: dt.datetime.now(dt.timezone.utc))
         # Weekly reports being put together, by week: several weeks may be
         # asked for in a row, each arriving when its history has been read.
@@ -1427,14 +1432,14 @@ class Controller:
             if problem is not None:
                 raise RuntimeError(f"could not list the accounts: {problem}")
             accounts = [list(tree.accounts) for tree in trees]
-            reports = await asyncio.to_thread(
+            summary = await asyncio.to_thread(
                 self.reports_fn, copy.deepcopy(self.config), accounts, list(range(1, last_week + 1))
             )
         except Exception as exc:  # noqa: BLE001 - reported
             log.warning("%s failed: %s", what, describe(exc))
             await self.send(f"⚠️ The {what} failed: {html.escape(describe(exc))}")
             return
-        lines = weekly.render_summary(weekly.Summary(reports), now=self.utcnow())
+        lines = weekly.render_summary(summary, now=self.utcnow())
         await self.send(title, plain="\n".join(lines), pre=True)
 
     def _switch_weekly(self, on: bool) -> Reply:
@@ -1477,15 +1482,31 @@ class Controller:
         await self.send(f"📅 <b>Week {report.week}</b>", plain="\n".join(lines), pre=True)
 
     async def weekly_loop(self) -> None:
-        """Send each finished week's report once, when the switch is on."""
+        """At each week's end save the accounts' totals; and with the switch on,
+        send the finished week's report once."""
         while True:
             await asyncio.sleep(WEEKLY_CHECK_S)
-            try:
-                await self._weekly_tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - try again next tick
-                log.warning("weekly report: %s", describe(exc))
+            for step in (self._keep_totals, self._weekly_tick):
+                try:
+                    await step()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - try again next tick
+                    log.warning("weekly report: %s", describe(exc))
+
+    async def _keep_totals(self) -> None:
+        """Whatever the switch says: a report asked for by hand needs them too."""
+        week = weekly.last_finished_week(self.utcnow())
+        if self.totals_fn is None or self.trees_fn is None or week <= self._totals_kept:
+            return
+        self._refresh_config()
+        trees, problem = await self._read_trees()
+        if problem is not None:
+            raise RuntimeError(f"could not list the accounts: {problem}")
+        await asyncio.to_thread(
+            self.totals_fn, copy.deepcopy(self.config), [list(tree.accounts) for tree in trees], week
+        )
+        self._totals_kept = week
 
     async def _weekly_tick(self) -> None:
         if not self.weekly.get("enabled") or self.report_fn is None or self.trees_fn is None:
@@ -1885,6 +1906,7 @@ async def serve(
     from . import menu
     from .menu import account_trees, plan_balance, plan_collect, submit_plan, write_setting
 
+    totals_path = weekly.totals_path(config)
     controller = Controller(
         config, dry_run,
         run_fn=cmd_run, flatten_fn=cmd_flatten, status_fn=capture_status,
@@ -1896,9 +1918,13 @@ async def serve(
         trees_fn=account_trees,
         write_setting=write_setting,
         files=menu,
-        report_fn=lambda cfg, trees, week: weekly.build_report(cfg.http_url, trees, week),
-        reports_fn=lambda cfg, trees, weeks: weekly.build_reports(cfg.http_url, trees, weeks),
+        report_fn=lambda cfg, trees, week: weekly.build_report(
+            cfg.http_url, trees, week, saved_in=totals_path),
+        reports_fn=lambda cfg, trees, weeks: weekly.build_summary(
+            cfg.http_url, trees, weeks, saved_in=totals_path),
         weekly_path=_weekly_path(config),
+        totals_fn=(lambda cfg, trees, week: weekly.keep_totals(cfg.http_url, trees, week, totals_path))
+        if totals_path else None,
     )
     poller = TelegramPoller(telegram.bot_token)
     strangers: set[int] = set()

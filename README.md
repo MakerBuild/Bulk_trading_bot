@@ -412,10 +412,15 @@ line counts the current run only.
 
 The exchange returns only each account's latest few thousand trades, and says
 nothing when it stops. An account that trades a lot loses its older trades within
-days. The report notices: an account opened inside the week is then counted from
-the totals the exchange keeps for it (fees, realized and open result, funding),
-less anything after the week, and its volume before the cut is worked out from
-the fee rate (shown with a `~`). Otherwise the report says the figures are a lower bound.
+days. So while the Telegram control is running, on or off a run, the bot saves each
+account's lifetime totals (fees, realized and open result, funding), which the
+exchange does keep, as they were at each week's end, in `week_totals.json` beside
+the state file. A week whose trades are gone is then the difference between two of
+those, and its volume is worked out from the fee rate (shown with a `~`). An account
+opened inside the week needs no saved totals. Without either, the report says
+`not known`, or `at least` when part of the week can still be read. The all-weeks
+total still includes such weeks when it is known when each account was opened;
+their own lines show `?`.
 
 ---
 

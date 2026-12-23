@@ -144,8 +144,9 @@ def test_weekly_report_for_the_week_asked(path, monkeypatch, capsys):
     monkeypatch.setattr(menu, "_trees", trees)
     asked = []
 
-    def build(base_url, accounts, week):
+    def build(base_url, accounts, week, *, saved_in):
         asked.append((accounts, week))
+        assert saved_in.endswith("week_totals.json"), "the file the Telegram control writes"
         return weekly.WeekReport(
             week=week, start=weekly.week_window(week)[0], end=weekly.week_window(week)[1],
             balance_start=1500.0, balance_end=1492.75, external_net=0.0, fees=5.0, price=2.25,
@@ -157,6 +158,21 @@ def test_weekly_report_for_the_week_asked(path, monkeypatch, capsys):
     menu._weekly_report(loaded(path))
     assert asked == [([[M1, S1], [M2]], 3)]
     assert "Week 3" in capsys.readouterr().out
+
+
+def test_the_average_over_all_weeks(path, monkeypatch, capsys):
+    monkeypatch.setattr(menu, "_trees", trees)
+
+    def build(base_url, accounts, weeks, *, saved_in):
+        assert accounts == [[M1, S1], [M2]] and weeks[0] == 1
+        week = weekly.WeekReport(week=1, start=weekly.week_window(1)[0], end=weekly.week_window(1)[1],
+                                 balance_start=10.0, balance_end=3.0, fees=7.0, volume=40_000.0)
+        return weekly.Summary([week], week)
+
+    monkeypatch.setattr(weekly, "build_summary", build)
+    answers(monkeypatch, "a")
+    menu._weekly_report(loaded(path))
+    assert "Spent     $7.00" in capsys.readouterr().out
 
 
 def test_a_week_not_ended_is_refused(path, monkeypatch, capsys):
