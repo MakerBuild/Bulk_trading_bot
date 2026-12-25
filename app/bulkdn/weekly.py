@@ -1073,8 +1073,8 @@ def _bets(report: WeekReport) -> list[str]:
     if abs(report.unhedged) < CENT:
         return []
     sign = "+" if report.unhedged > 0 else "-"
-    return [f"Unhedged  {sign}${_money(abs(report.unhedged))}  "
-            "(price result of positions with no hedge on these accounts, not in Spent)"]
+    return [f"Trading PnL  {sign}${_money(abs(report.unhedged))}  "
+            "(positions with no hedge on these accounts, not in Spent)"]
 
 
 def render(

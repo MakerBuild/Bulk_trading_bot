@@ -102,14 +102,14 @@ def test_a_position_with_no_hedge_is_not_a_cost():
     lines = weekly.render(r)
     assert "Spent     $2.40" in lines
     assert "  fees $2.40 + spread/slippage $0.00 + funding $0.00" in lines
-    assert any(line.startswith("Unhedged  +$400.00  (") for line in lines)
+    assert any(line.startswith("Trading PnL  +$400.00  (") for line in lines)
     assert "Volume    $2,400  (10.00 bps, 0.1000%)" in lines
 
 
 def test_a_loss_on_one_is_not_a_cost_either():
     r = adds_up(Exchange({MASTER: [(*BET[:2], -10.0, 100.0, 140.0)]}).week())
     assert r.unhedged == pytest.approx(-400.0) and r.spent == pytest.approx(2.4)
-    assert any(line.startswith("Unhedged  -$400.00  (") for line in weekly.render(r))
+    assert any(line.startswith("Trading PnL  -$400.00  (") for line in weekly.render(r))
 
 
 @pytest.mark.parametrize("tree", [[[MASTER, SUB]], [[MASTER], [SUB]]])
@@ -119,7 +119,7 @@ def test_a_hedged_pair_costs_its_spread(tree):
         MASTER: [BET], SUB: [(BET[0] + late, BET[1] + late, -10.0, 99.9, 140.2)],
     }).week(trees=tree))
     assert r.unhedged == 0.0 and r.price == pytest.approx(3.0)
-    assert not any("Unhedged" in line for line in weekly.render(r))
+    assert not any("Trading PnL" in line for line in weekly.render(r))
 
 
 def test_a_leg_closed_before_its_hedge_came_is_slippage():
@@ -182,7 +182,7 @@ def test_the_total_across_the_weeks_is_the_sum_of_them():
     whole = adds_up(summary.whole)
     assert whole.unhedged == pytest.approx(900.0) == pytest.approx(sum(r.unhedged for r in summary.reports))
     lines = weekly.render_summary(summary)
-    assert any(line.startswith("Unhedged  +$900.00  (") for line in lines)
+    assert any(line.startswith("Trading PnL  +$900.00  (") for line in lines)
 
 
 # -- accounts whose trades are partly gone ---------------------------------------
