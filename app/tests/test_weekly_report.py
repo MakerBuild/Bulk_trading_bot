@@ -426,7 +426,7 @@ NEW = "Nnnn3333"
 CUT = START + 3 * DAY  # the oldest trade the exchange still returns
 
 
-def lifetime_post(opened, later=()):
+def lifetime_post(opened, later=(), older=(), funding=(), closed=()):
     """An account opened at `opened` that paid $10 fees and $1 spread in all;
     the exchange returns only its trades from CUT on ($2 of the fees)."""
     def answer(body):
@@ -439,8 +439,10 @@ def lifetime_post(opened, later=()):
         rows = {
             "fills": [*later,
                       fill(NEW, False, 10.0, 100.0, -1.0, CUT + DAY, 2),
-                      fill(NEW, True, 10.0, 100.0, -1.0, CUT, 1)],
-            "fundingHistory": [],
+                      fill(NEW, True, 10.0, 100.0, -1.0, CUT, 1),
+                      *older],
+            "fundingHistory": list(funding),
+            "positions": list(closed),
             "activityHistory": [{"from": OUTSIDE, "to": NEW, "amount": 500.0,
                                  "status": "completed", "timestamp": ns(opened)}],
         }[kind]
@@ -448,9 +450,9 @@ def lifetime_post(opened, later=()):
     return answer
 
 
-def cut_report(opened, later=()):
-    return weekly.build_report("https://api", [[NEW]], 9, post=lifetime_post(opened, later),
-                               get_json=get_json)
+def cut_report(opened, later=(), week=9, saved_in=None, **more):
+    return weekly.build_report("https://api", [[NEW]], week, post=lifetime_post(opened, later, **more),
+                               get_json=get_json, saved_in=saved_in)
 
 
 def test_an_account_opened_this_week_counts_from_its_own_totals():
@@ -493,6 +495,65 @@ def test_a_week_with_none_of_its_trades_left_is_not_known_rather_than_free():
     assert "Balance   not known -> not known  (1 accounts)" in lines
     assert "Spent     not known" in lines and "Volume    not known" in lines
     assert not any("$" in line or "per AURA" in line or "positions were open" in line for line in lines)
+
+
+OLD = START - 30 * DAY
+# Seen live: the exchange returned the latest few thousand trades, and
+# right after them two from a month before.
+STRAY = [fill(NEW, True, 0.1, 100.0, -0.01, START - 20 * DAY, 90)]
+# Held 5 at one payment and nothing at the next, with no trade in between read.
+HELD = [{"symbol": "NVDA-USD", "size": size, "payment": 0.0, "markPrice": 100.0, "timestamp": ns(when)}
+        for size, when in ((5.0, START + DAY), (0.0, START + 2 * DAY))]
+
+
+def test_a_stray_old_trade_does_not_make_the_history_whole():
+    r = cut_report(OLD, older=STRAY, funding=HELD)
+    assert r.missing == [NEW] and not r.start_known and r.end_known
+    lines = "\n".join(weekly.render(r))
+    assert "Spent     at least $2.00" in lines and "before Nov 03 13:00 UTC" in lines
+
+
+def test_payments_the_trades_account_for_are_no_hole():
+    # Ten held from CUT to a day later, as the trades say; read back to CUT.
+    held = [{**HELD[0], "size": 10.0, "timestamp": ns(CUT + dt.timedelta(hours=1))},
+            {**HELD[0], "size": 10.0, "timestamp": ns(CUT + dt.timedelta(hours=2))}]
+    trades = lifetime_post(OLD)({"type": "fills", "user": NEW})["data"]
+    assert weekly._hole_end(trades, held, NEW) == 0.0
+    assert weekly._hole_end(trades, [*held, HELD[1]], NEW) == 0.0
+    # Held before the trades begin and next, days later, after they end: they
+    # are whole from their first on, not from that later payment.
+    late = {**HELD[1], "timestamp": ns(CUT + 3 * DAY)}
+    assert weekly._hole_end(trades, [HELD[0], late], NEW) == CUT.timestamp()
+
+
+def closed(when, fees, result, amount=10.0, price=100.0):
+    return {"symbol": "NVDA-USD", "quantity": -amount, "totalVolume": 2 * amount, "avgOpenPrice": price,
+            "avgClosePrice": price, "fees": -fees, "realizedPnl": -result, "funding": 0.0,
+            "openTime": ns(when - dt.timedelta(minutes=5)), "closeTime": ns(when)}
+
+
+# All ten dollars of fees: 3 before the week, 6 in it, 1 after.
+CLOSED = [closed(END + DAY, 1.0, 0.1), closed(CUT, 4.0, 0.3, 20.0), closed(START + DAY, 2.0, 0.2),
+          closed(START - DAY, 3.0, 0.4)]
+
+
+@pytest.mark.parametrize("older", [[], STRAY])
+def test_closed_positions_stand_in_for_missing_trades(older, tmp_path):
+    # A volume saved while the hole was not noticed does not count either.
+    path = tmp_path / "week_totals.json"
+    path.write_text(json.dumps({"9": {NEW: {"fees": 9.0, "price": 0.9, "funding": 0.0, "volume": 7.0}}}))
+    r = cut_report(OLD, older=older, closed=CLOSED, saved_in=str(path))
+    assert (r.fees, r.price, r.spent) == pytest.approx((6.0, 0.5, 6.5))
+    assert r.volume == pytest.approx(6_000.0) and not r.volume_estimated
+    assert not r.missing and not r.caveats
+    assert (r.balance_start, r.balance_end) == pytest.approx((496.6, 490.1))
+    before = cut_report(OLD, older=older, closed=CLOSED, week=8)
+    assert (before.fees, before.spent) == pytest.approx((3.0, 3.4))
+    assert before.balance_end == pytest.approx(496.6)
+
+
+def test_closed_positions_that_do_not_add_up_are_not_used():
+    assert cut_report(OLD, closed=CLOSED[:-1]).missing == [NEW]
 
 
 def ask(week, path, opened=START - 30 * DAY):

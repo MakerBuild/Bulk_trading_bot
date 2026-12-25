@@ -22,11 +22,14 @@ payout. A sub-account's trading is credited to its master.
 Both are read from public, unsigned endpoints. Nothing here signs or trades.
 
 The exchange returns only each account's latest few thousand trades, so within
-days a busy account's week can no longer be worked back. Its own lifetime
-totals (`_lifetime`) still hold, so the bot saves what they were at each week's
-end (`keep_totals`) while the trades since then can still be read: the
-difference between two of those is a week, with or without its trades. A week
-with neither is reported as not known, never as a figure.
+days a busy account's week can no longer be worked back from them. Its closed
+positions are kept the same way but are far fewer, each with its own fees and
+result, so they go back further: when they add up to the account's lifetime
+totals (`_lifetime`) they stand in for the trades. For an account with too many
+of those as well, the bot saves its lifetime totals at each week's end
+(`keep_totals`): the difference between two of those is a week, with or without
+its trades. A week with none of these is reported as not known, never as a
+figure.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -66,6 +70,8 @@ ALL_WEEKS_PAGES = 400
 PAGE_ROWS = 1000
 # Below this a difference between two dollar sums is rounding.
 CENT = 0.01
+# More than opening a position ever costs, as a share of it.
+OPENING_FEE = 0.001
 COSTS = ("fees", "price", "funding")
 
 Post = Callable[[dict], Any]
@@ -152,21 +158,17 @@ def rows_since(
     post: Post, kind: str, user: str, since: float, max_pages: int = MAX_PAGES
 ) -> tuple[list[dict], bool]:
     """Every `kind` history row of `user` from `since` on. (rows, complete)."""
-    rows, complete, _reached = _read_rows(post, kind, user, since, max_pages)
-    return rows, complete
+    rows, complete, _more = _read_rows(post, kind, user, since, max_pages)
+    return _since(rows, since), complete
 
 
 def _read_rows(
     post: Post, kind: str, user: str, since: float, max_pages: int
 ) -> tuple[list[dict], bool, bool]:
-    """(rows from `since` on, complete, reached).
+    """(every row read, some of them older than `since`; complete; more).
 
-    `complete`: the read ended on its own, not at `max_pages`. `reached`: a row
-    older than `since` came back, so nothing between `since` and the oldest row
-    can be missing. A read that is complete but did not reach `since` either
-    has nothing older, or the exchange stopped there: it keeps only each
-    account's latest few thousand trades and says no more pages when it runs
-    out of them -- which one, only the account's own lifetime totals tell.
+    `complete`: the read ended on its own, not at `max_pages`. `more`: it ended
+    before the exchange ran out of rows.
     """
     rows: list[dict] = []
     cursor = None
@@ -178,10 +180,10 @@ def _read_rows(
         rows += page
         times = [t for t in (_when(row) for row in page) if t is not None]
         if times and min(times) < since:
-            return _since(rows, since), True, True
+            return rows, True, bool(cursor)
         if not cursor or not page:
-            return _since(rows, since), True, False
-    return _since(rows, since), False, False
+            return rows, True, False
+    return rows, False, True
 
 
 def _since(rows: list[dict], since: float) -> list[dict]:
@@ -261,16 +263,20 @@ class History:
 
     since: float
     trees: list[list[str]]
+    read_at: float = field(default_factory=time.time)
     # (user, its tree's accounts, the account now, fills, funding, activity)
     per_account: list[tuple] = field(default_factory=list)
     prices: dict[str, float] = field(default_factory=dict)
     # master pubkey -> the indexer's categories for it, or None if unread.
     categories: dict[str, dict | None] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
-    # Accounts whose trades came back only from some point after `since`
-    # (see `_read_rows`), and when each account was opened, if its whole
-    # transfer history was read.
-    cut_short: set[str] = field(default_factory=set)
+    # Accounts some of whose trades did not come back, and the moment from which
+    # all of them did (see `_all_read_from`). Any other account's are all here.
+    reads_from: dict[str, float] = field(default_factory=dict)
+    # Those of them whose closed positions did all come back. These are used
+    # instead of the trades: that they are complete is checked, to the cent.
+    closed: dict[str, list[dict]] = field(default_factory=dict)
+    # When each account was opened, if its whole transfer history was read.
     opened: dict[str, float | None] = field(default_factory=dict)
     # week -> account -> its lifetime totals when that week ended, and, as
     # "volume", what it traded in that week alone (the exchange keeps no total).
@@ -300,14 +306,19 @@ def read_history(
         kin = set(tree)
         for user in tree:
             account = wire.unwrap_full_account(post({"type": "fullAccount", "user": user}))
-            fills, _full, reached = _read_rows(post, "fills", user, since, max_pages)
+            read, _full, more = _read_rows(post, "fills", user, since, max_pages)
+            fills = _since(read, since)
             funding, full_funding = rows_since(post, "fundingHistory", user, since, max_pages)
             # From the very first, which is short (transfers only): the oldest
             # row says when the account was opened.
             activity, full_activity = rows_since(post, "activityHistory", user, 0.0, max_pages)
             history.opened[user] = _opened(activity) if full_activity else None
-            if not reached:
-                history.cut_short.add(user)
+            read_from = _all_read_from(account, read, more, funding, user, since)
+            if read_from is not None:
+                history.reads_from[user] = read_from
+                closed = _closed_positions(post, user, account, max_pages)
+                if closed is not None:
+                    history.closed[user] = closed
             if not (full_funding and full_activity):
                 history.caveats.append(
                     f"{user[:6]}: history longer than this report reads -- figures are a lower bound"
@@ -329,6 +340,89 @@ def read_history(
             continue
         history.categories[master] = body.get("categories") or {}
     return history
+
+
+def _all_read_from(
+    account: dict, read: list[dict], more: bool, funding: list[dict], user: str, since: float
+) -> float | None:
+    """The moment from which every trade of the account is in `read`, or None
+    when every one from `since` on is.
+
+    The exchange keeps only each account's latest few thousand trades and says
+    no more pages when it runs out of them. A row older than `since` does not
+    prove that nothing is missing after it: a few much older trades can follow
+    the kept ones (seen live: two from a month before), with weeks of trading
+    missing in between. Only a read that stopped with more to come is whole for
+    certain; at the end of what is kept, the account's own lifetime fees tell
+    whether anything is missing.
+    """
+    if more and read and _oldest(read) < since:
+        return None
+    if _lifetime(account)["fees"] - -_own_fees(read, user).fees_usd <= CENT:
+        return None
+    if not read:
+        return float("inf")
+    return max(_oldest(read), _hole_end(read, funding, user))
+
+
+def _hole_end(fills: list[dict], funding: list[dict], user: str) -> float:
+    """The first trade after the latest stretch with some missing; 0 if none is.
+
+    Each funding payment says how much was held when it was paid, and between
+    two of them the trades must account for the change. Where they do not, the
+    trades missing begin after the first of the two; the second can be days
+    later, in a market seldom held, so it says nothing about where they end.
+    """
+    by_symbol: dict[str, list[tuple[float, float, float]]] = {}
+    for row in funding:
+        when = _when(row)
+        if when is None or row.get("size") is None:
+            continue
+        by_symbol.setdefault(row.get("symbol") or "", []).append(
+            (when, float(row["size"]), float(row.get("markPrice") or 0.0)))
+    latest = None
+    for symbol, held in by_symbol.items():
+        trades = [row for row in fills if (row.get("symbol") or row.get("sym")) == symbol]
+        held.sort()
+        for (t0, size0, _), (t1, size1, price) in zip(held, held[1:], strict=False):
+            between = [row for row in trades if t0 < (_when(row) or 0.0) <= t1]
+            traded = _own_fees(between, user).base_by_symbol.get(symbol, 0.0)
+            if abs(size1 - size0 - traded) * price >= 1.0:
+                latest = max(latest or t0, t0)
+    if latest is None:
+        return 0.0
+    return min((t for t in (_when(row) for row in fills) if t is not None and t > latest),
+               default=float("inf"))
+
+
+def _closed_positions(post: Post, user: str, account: dict, max_pages: int) -> list[dict] | None:
+    """Every position the account has closed, or None when some are missing.
+
+    Kept like the trades, only the latest few thousand, and told apart the same
+    way: their fees must add up to the account's lifetime fees, less what
+    opening the positions it holds now has cost.
+    """
+    rows, complete, _more = _read_rows(post, "positions", user, 0.0, max_pages)
+    held = sum(abs(float(p.get("notional") or 0.0)) for p in account.get("positions") or [])
+    missing = _lifetime(account)["fees"] - _closed_cost(rows, "fees")
+    return rows if complete and missing <= CENT + held * OPENING_FEE else None
+
+
+def _closed_at(row: dict) -> float:
+    return epoch_seconds(float(row.get("closeTime") or 0.0))
+
+
+def _closed_cost(rows: list[dict], name: str) -> float:
+    return -sum(float(row.get(name) or 0.0) for row in rows)
+
+
+def _closed_volume(rows: list[dict]) -> float:
+    """`totalVolume` is in the base asset, half of it traded each way."""
+    return sum(
+        abs(float(row.get("totalVolume") or 0.0)) / 2
+        * (float(row.get("avgOpenPrice") or 0.0) + float(row.get("avgClosePrice") or 0.0))
+        for row in rows
+    )
 
 
 def week_from(history: History, week: int) -> WeekReport:
@@ -360,7 +454,7 @@ def _span(history: History, first: int, last: int) -> WeekReport:
             if other not in everyone:
                 report.external_net += _transfers([row], user)
         inside = _between(fills, t0, t1)
-        if not _reads_back_to(history, user, account, fills, t0):
+        if not _reads_back_to(history, user, t0):
             before = _totals_at(history, user, account, fills, funding, first - 1)
             after = _totals_at(history, user, account, fills, funding, last)
             if before is not None and after is not None:
@@ -369,8 +463,9 @@ def _span(history: History, first: int, last: int) -> WeekReport:
                 report.price += cost["price"]
                 report.funding += cost["funding"]
                 report.volume += _volume(history, user, account, fills, funding, first, last, cost["fees"])
-                # Fees and spread are exact; the volume is worked out, shown as "~".
-                report.volume_estimated = True
+                if user not in history.closed:
+                    # Fees and spread are exact; the volume is worked out, shown as "~".
+                    report.volume_estimated = True
                 continue
             report.missing.append(user)
         week_fills = Realised.from_fills(inside, kin, seen, user=user)
@@ -408,7 +503,7 @@ def _balance_at(history: History, week: int) -> tuple[float, bool, float | None]
     held_usd: float | None = None
     for user, kin, account, fills, funding, activity in history.per_account:
         moved = _transfers(_after(activity, moment), user)
-        if _reads_back_to(history, user, account, fills, moment):
+        if _reads_back_to(history, user, moment):
             later = Realised.from_fills(_after(fills, moment), kin, user=user)
             moved += (
                 later.fees_usd
@@ -440,16 +535,13 @@ def _oldest(fills: list[dict]) -> float:
     return min(t for t in (_when(row) for row in fills) if t is not None)
 
 
-def _reads_back_to(
-    history: History, user: str, account: dict, fills: list[dict], moment: float
-) -> bool:
+def _reads_back_to(history: History, user: str, moment: float) -> bool:
     """Every trade of this account after `moment` came back."""
-    if user not in history.cut_short:
+    if moment >= history.read_at:  # the week in progress: nothing is after it
         return True
-    if fills and _oldest(fills) <= moment:
-        return True
-    # Every fee it ever paid is in the trades read: there are no older ones.
-    return _lifetime(account)["fees"] - -_own_fees(fills, user).fees_usd <= CENT
+    if user in history.closed:
+        return False
+    return history.reads_from.get(user, 0.0) <= moment
 
 
 def _totals_at(
@@ -457,7 +549,7 @@ def _totals_at(
 ) -> dict[str, float] | None:
     """The account's lifetime totals when `week` ended; None if they cannot be told."""
     moment = _ended(week)
-    if _reads_back_to(history, user, account, fills, moment):
+    if _reads_back_to(history, user, moment):
         now = _lifetime(account)
         later = _own_fees(_after(fills, moment), user)
         return {
@@ -469,7 +561,25 @@ def _totals_at(
     opened = history.opened.get(user)
     if opened is not None and opened >= moment:
         return dict.fromkeys(COSTS, 0.0)
+    if user in history.closed:
+        return _totals_from_closed(account, history.closed[user], funding, moment)
     return history.saved.get(week, {}).get(user)
+
+
+def _totals_from_closed(
+    account: dict, closed: list[dict], funding: list[dict], moment: float
+) -> dict[str, float]:
+    """The lifetime totals at `moment`, worked back over the positions closed
+    since. One held across that moment counts where it was closed."""
+    now = _lifetime(account)
+    later = [row for row in closed if _closed_at(row) > moment]
+    opening = max(0.0, now["fees"] - _closed_cost(closed, "fees"))
+    realized = -float((account.get("margin") or {}).get("realizedPnl") or 0.0)
+    return {
+        "fees": now["fees"] - opening - _closed_cost(later, "fees"),
+        "price": realized - _closed_cost(later, "realizedPnl"),
+        "funding": now["funding"] + sum(float(r.get("payment") or 0.0) for r in _after(funding, moment)),
+    }
 
 
 def _volume(
@@ -478,9 +588,13 @@ def _volume(
 ) -> float:
     """What the account traded in weeks `first` to `last`, `fees` paid in all.
 
-    A week whose volume was saved counts as saved: that was worked out while
-    more of its trades could be read. The rest is estimated.
+    Exact from its closed positions. Else a week whose volume was saved counts
+    as saved: that was worked out while more of its trades could be read. The
+    rest is estimated.
     """
+    if user in history.closed:
+        start, end = week_window(first)[0].timestamp(), _ended(last)
+        return _closed_volume([row for row in history.closed[user] if start < _closed_at(row) <= end])
     volume = 0.0
     inside = _between(fills, week_window(first)[0].timestamp(), _ended(last))
     for week in range(first, last + 1):
@@ -505,7 +619,7 @@ def _volume_estimate(inside: list[dict], fills: list[dict], user: str, fees: flo
 
 
 def _missing_note(history: History, users: list[str]) -> str:
-    oldest = [_oldest(fills) for user, _kin, _account, fills, *_ in history.per_account
+    oldest = [history.reads_from[user] for user, _kin, _account, fills, *_ in history.per_account
               if user in users and fills]
     since = f" before {dt.datetime.fromtimestamp(max(oldest), UTC):%b %d %H:%M} UTC" if oldest else ""
     return (
