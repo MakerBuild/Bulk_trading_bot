@@ -356,8 +356,9 @@ async def flatten(
     feed: MarketFeed,
     symbols: Sequence[str],
     max_passes: int = 3,
-) -> None:
-    """Market-close every strategy position on both accounts.
+) -> bool:
+    """Market-close every strategy position on both accounts. True when nothing
+    an order could still close is left.
 
     Reduce-only throughout, so a stale position reading can never flip an
     account into a new position in the opposite direction. Runs a few passes
@@ -392,7 +393,7 @@ async def flatten(
         if not outstanding:
             log.info("flatten: all strategy positions are closed")
             _report_dust("flatten", sessions, book, feed, symbols)
-            return
+            return True
 
         log.info(
             "flatten pass %d/%d: closing %d position(s)",
@@ -444,6 +445,12 @@ async def flatten(
             ", ".join(leftovers),
             extra={"alert": True},
         )
+    return not any(
+        tradeable_size(
+            feed.specs[symbol], abs(book.effective(session.pubkey, symbol)), feed.reference_price(symbol)
+        )
+        for session in sessions.values() for symbol in symbols if symbol in feed.specs
+    )
 
 
 # How far past the market's minimum a dust position is grown before it is
@@ -469,7 +476,8 @@ async def sweep_dust(
     the exchange will take. Two trades of about a dollar each; the fee is a
     fraction of a cent.
 
-    Only for Close All, which an operator runs on purpose to be flat. Not for
+    For Close All, which an operator runs on purpose to be flat, and for a
+    cycle's exit, whose accounts go on to trade the same market. Not for
     the emergency stop: growing a position while something is wrong is not
     what that is for, and it leaves dust as it always has.
 
@@ -742,6 +750,11 @@ async def _await_change(
         await asyncio.sleep(FLATTEN_READ_INTERVAL_S)
 
 
+# How long past its deadline a close by book goes on asking for the positions
+# it needs to hedge its last slice.
+READ_GRACE_S = 120.0
+
+
 class _BookCloser:
     """One `flatten_by_book` call: its settings, its deadline, its log."""
 
@@ -822,8 +835,18 @@ class _BookCloser:
                      + self.book.effective(short.pubkey, symbol))
         fresh = True
         while True:
-            if not fresh:
-                await _read_what_can_be_read(pair, self.book)
+            if not fresh and await _read_what_can_be_read(pair, self.book):
+                # Both, or nothing more goes out: a slice that filled unseen
+                # was followed by the next one, and never by its hedge.
+                if loop.time() >= self.deadline + READ_GRACE_S:
+                    log.critical(
+                        "close by book: %s: positions cannot be read, so its last slice may "
+                        "be unhedged -- MANUAL ACTION REQUIRED: check both accounts", key,
+                        extra={"alert": True},
+                    )
+                    return False
+                await asyncio.sleep(FLATTEN_RETRY_PAUSE_S)
+                continue
             fresh = True
             held_long = self.book.effective(long.pubkey, symbol)
             held_short = self.book.effective(short.pubkey, symbol)

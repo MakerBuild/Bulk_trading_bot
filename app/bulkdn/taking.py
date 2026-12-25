@@ -282,6 +282,8 @@ class TakerExecutor:
         self._is_neutral = lambda roles: True
         self._waiting_on_a_read = lambda roles: False
         self._mark_unread = lambda session, why: None
+        # The liquidation guard, told of slices against a held position.
+        self.own_orders = None
         self._sent: dict[str, _Sent] = {}
         self._last_sent_at: dict[str, float] = {}
         self._said: dict[str, tuple[str, float]] = {}
@@ -307,10 +309,14 @@ class TakerExecutor:
     # -- what the strategy calls --------------------------------------------
 
     def remaining_size(self, roles: LegRoles, leg: LegState) -> float:
-        position = abs(self.book.effective(roles.maker, roles.symbol))
+        """See `Chaser.remaining_size`: signed towards the side being traded."""
+        side = 1.0 if roles.maker_is_buy else -1.0
+        held = side * self.book.effective(roles.maker, roles.symbol)
         if roles.reduce_only:
-            return position
-        return max(0.0, leg.target_size - position)
+            return max(0.0, -held)
+        if leg.target_size <= 0:
+            return 0.0  # nothing to open, whatever is on the other side
+        return max(0.0, leg.target_size - held)
 
     def may_be_resting(self, session: AccountSession, oid: str | None) -> bool:
         # An IOC never rests.
@@ -362,6 +368,9 @@ class TakerExecutor:
             cap = params.max_order_size
         if roles.max_order_size is not None:
             cap = roles.max_order_size
+        # A cap written in dollars is held in coins, so a fall in the price
+        # can take it under the smallest order there is.
+        cap = max(cap, min_order_size(spec, touch))
         if self.max_net_exposure_usd is not None:
             price = max(quote.best_bid, quote.best_ask)
             exposure_cap = self.max_net_exposure_usd * SLICE_SHARE_OF_EXPOSURE / price
@@ -372,6 +381,12 @@ class TakerExecutor:
                     f"small for one minimum order of {symbol}: a slice is at most "
                     f"{SLICE_SHARE_OF_EXPOSURE:.0%} of it",
                 )
+            # Less what the market is one-sided by already, the same way: two
+            # groups in one market are judged together by the risk check.
+            net = sum(self.book.effective(pubkey, symbol) for pubkey in self.sessions)
+            exposure_cap -= max(0.0, net if roles.maker_is_buy else -net)
+            if exposure_cap < min_order_size(spec, touch):
+                return self._wait(key, symbol, "another group's slice is still being hedged")
             cap = min(cap, exposure_cap)
         plan = plan_slice(
             opener_buys=roles.maker_is_buy, bids=bids, asks=asks, spec=spec,
@@ -401,6 +416,12 @@ class TakerExecutor:
         )
         sent_at = time.monotonic()
         self._last_sent_at[key] = sent_at
+        signed = plan.size if roles.maker_is_buy else -plan.size
+        noted = self.own_orders is not None and before * signed < 0
+        if noted:
+            # Trading against something left over on this account shrinks it,
+            # and the guard would take that for a position closed from outside.
+            self.own_orders.note_own_order(roles.maker, symbol, signed)
         try:
             responses = await session.take(
                 symbol, roles.maker_is_buy, plan.limit_price, plan.size,
@@ -409,6 +430,8 @@ class TakerExecutor:
         except OrderRejected as exc:
             # An answer: nothing traded. Counted toward the reject streak by
             # `submit`, like any refusal.
+            if noted:
+                self.own_orders.withdraw_own_order(roles.maker, symbol, signed)
             log.warning("%s: taker slice refused: %s", key, describe(exc))
             return ChaseOutcome(symbol, "skipped", "refused")
         except Exception:

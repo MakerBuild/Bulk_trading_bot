@@ -123,9 +123,13 @@ async def test_a_pair_is_one_group_on_two_markets_in_opposite_directions(tmp_pat
     obj = pair_strategy(tmp_path)
     running = set()
     assert obj._draw_pair(running, {NVDA: 1.5, TSLA: 2.5})
+    legs = {}
+    drop = obj._drop_finished_leg
+    obj._drop_finished_leg = lambda key: (legs.update({key: obj.state.legs[key]}), drop(key))
     await asyncio.gather(*running)
 
-    first, second = (obj.state.legs[k] for k in ("g1:NVDA-USD", "g1:TSLA-USD"))
+    first, second = (legs[k] for k in ("g1:NVDA-USD", "g1:TSLA-USD"))
+    assert not obj.state.legs and obj.state.last_group_id == 1
     assert first.maker == second.maker and first.takers == second.takers, "one pair of accounts"
     assert first.maker_is_buy != second.maker_is_buy, "long one, short the other"
     assert {(key, size, once) for key, size, once, _ in obj.ran} == {
@@ -173,6 +177,8 @@ async def test_after_a_restart_the_two_legs_resume_as_one_pair(tmp_path):
 
 class Sizing:
     apply_sizing = cli.Runtime.apply_sizing
+    _clamp_leverage = cli.Runtime._clamp_leverage
+    _cap_to_position_limit = cli.Runtime._cap_to_position_limit
 
     def __init__(self, per_cycle):
         self.config = Config(markets=[], risk=RiskConfig(), private_key="x", mode="auto-spread")

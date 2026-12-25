@@ -47,6 +47,7 @@ import io
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import sys
@@ -199,6 +200,10 @@ class PollConflict(RuntimeError):
     """Telegram says another process is polling this bot token."""
 
 
+class BadToken(RuntimeError):
+    """Telegram does not know this bot token."""
+
+
 Buttons = list[list[tuple[str, str]]]
 
 
@@ -240,6 +245,10 @@ class Pending:
     moves: list | None = None
 
 
+# A second tap on a confirmation this soon after the first repeats its answer.
+REPEAT_TAP_S = 60.0
+
+
 class BotApi:
     """The few Bot API calls this needs, on one session."""
 
@@ -256,6 +265,8 @@ class BotApi:
         ) as response:
             if response.status == 409:
                 raise PollConflict("another process is polling this bot token")
+            if response.status in (401, 404) and method == "getUpdates":
+                raise BadToken("telegram does not know this bot token")
             payload = await response.json()
         if not payload.get("ok"):
             raise RuntimeError(f"telegram {method}: {payload.get('description', payload)}")
@@ -425,6 +436,8 @@ class Controller:
         self.strategy = None
         # Set once a starting run has a strategy to stop. See `_do_close`.
         self._strategy_ready = asyncio.Event()
+        # The last confirmation button acted on, and what it was answered.
+        self._spent: tuple[str, float, Reply] = ("", 0.0, Reply(""))
 
     # -- state -------------------------------------------------------------
 
@@ -563,18 +576,25 @@ class Controller:
             self.awaiting = None
             return await self._settings_press(action, code)
         pending = self.pending
+        if code and data == self._spent[0] and self.clock() < self._spent[1]:
+            # A second tap on the same button: the first one is being carried
+            # out, and "expired" over it read as if nothing had happened.
+            return self._spent[2]
         if pending is None or code != pending.code or self.clock() > pending.expires_at:
             # Not cleared: a stale button on an old message must not cancel
             # the question that is actually open.
             return Reply("⌛ This button has expired. Ask again.")
         self.pending = None
         if action == "cancel":
-            return Reply("Cancelled.")
-        if action in ("closebook", "closelimit") and pending.action == "close":
-            return self._execute(dataclasses.replace(pending, action=action))
-        if action != pending.action:
+            reply = Reply("Cancelled.")
+        elif action in ("closebook", "closelimit") and pending.action == "close":
+            reply = self._execute(dataclasses.replace(pending, action=action))
+        elif action != pending.action:
             return Reply("⌛ This button has expired. Ask again.")
-        return self._execute(pending)
+        else:
+            reply = self._execute(pending)
+        self._spent = (data, self.clock() + REPEAT_TAP_S, reply)
+        return reply
 
     # -- answers -----------------------------------------------------------------
 
@@ -635,24 +655,28 @@ class Controller:
         return Reply("⏹ Stopping -- orders are cancelled, open positions stay. 🛑 Close all closes them.")
 
     def _goal(self, volume: float | None) -> str:
-        if volume is not None:
-            return f"volume target ${volume:,.0f}"
+        """Everything that ends the run. A volume typed with /run replaces the
+        one in the settings and none of the other limits."""
         target = self.config.target
         goals = []
-        if target.volume_usd > 0:
-            goals.append(f"volume ${target.volume_usd:,.0f}")
+        if volume is None:
+            volume = target.volume_usd
+        if volume > 0:
+            goals.append(f"volume ${volume:,.0f}")
         if target.burn_usd > 0:
             goals.append(f"fees ${target.burn_usd:,.2f}")
         if target.cycles > 0:
             goals.append(f"{target.cycles} cycle(s)")
-        return ", ".join(goals) or "no target -- runs until Stop"
+        if len(goals) > 1:
+            return f"until {' or '.join(goals)}, whichever comes first"
+        return f"until {goals[0]}" if goals else "no target -- runs until Stop"
 
     def _ask_run(self, args: list[str]) -> Reply:
         if self.busy:
             return Reply(f"A {self.work_kind} is already in progress -- stop it first.")
         volume = None
         if args:
-            volume = _parse_amount(args[0])
+            volume = tg_settings.amount("".join(args))
             if volume is None or volume <= 0:
                 return Reply("Usage: /run or /run 250k (volume target in $)")
         code = self._new_pending("run", volume)
@@ -1132,12 +1156,26 @@ class Controller:
         note = f"✅ {html.escape(where + setting.label)}: {html.escape(before)} → {html.escape(value)}\n"
         if problem is not None:
             note += f"⚠️ Saved, but could not be read back: {html.escape(problem)}\n"
+        else:
+            note += self._over_limit()
         if symbol:
             return self._market_screen(symbol, note)
         section = next(
             name for name, (_, settings) in tg_settings.SECTIONS.items() if setting in settings
         )
         return self._section(section, note)
+
+    def _over_limit(self) -> str:
+        """A note when a size is above what Max position $ lets the bot open."""
+        limit = self.config.risk.openable_usd
+        sizes = [leg.notional_usd for leg in self.config.active_legs]
+        if self.config.mode == "auto-spread":
+            sizes = [self.config.auto_spread.notional_usd.high,
+                     *(leg.notional_usd for leg in self.config.markets if leg.enabled)]
+        if max(sizes, default=0.0) <= limit:
+            return ""
+        return (f"⚠️ The size is more than Max position $ allows: positions will be "
+                f"${limit:,.0f} at most. Raise Max position $ in ⚙️ Settings → 🛡 Risk &amp; pauses to trade more.\n")
 
     def _switch_market(self, symbol: str) -> Reply:
         self._refresh_config()
@@ -1686,11 +1724,7 @@ class Controller:
             # arriving or the run ending, whichever is first, rather than by
             # looking every half second.
             if self.strategy is None and not running.done():
-                ready = asyncio.ensure_future(self._strategy_ready.wait())
-                try:
-                    await asyncio.wait({running, ready}, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    ready.cancel()
+                await self._until_stoppable(running)
             if self.strategy is not None:
                 self.strategy.request_stop("telegram close")
             # Waited for, not cancelled: a run cut off between sending an order
@@ -1730,12 +1764,24 @@ class Controller:
                         "cancelled. Close again, or at market")
         await self.send(f"🛑 Close {verdict}. Press Status to see what is left.")
 
+    async def _until_stoppable(self, running: asyncio.Task, timeout_s: float | None = None) -> None:
+        """Wait for a run that is still starting to have a strategy, or to end."""
+        if self.strategy is not None or running.done():
+            return
+        ready = asyncio.ensure_future(self._strategy_ready.wait())
+        try:
+            await asyncio.wait({running, ready}, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+
     async def shutdown(self, timeout_s: float = 120.0) -> None:
         """Let work in progress finish before the process exits."""
         if not self.busy:
             return
-        if self.work_kind == "run" and self.strategy is not None:
-            self.strategy.request_stop("control loop exiting")
+        if self.work_kind == "run":
+            await self._until_stoppable(self.work, timeout_s)
+            if self.strategy is not None:
+                self.strategy.request_stop("control loop exiting")
         with contextlib.suppress(Exception):
             await asyncio.wait_for(asyncio.shield(self.work), timeout_s)
 
@@ -1748,20 +1794,6 @@ _PICK_PREFIX = 16
 
 def _short(pubkey: str) -> str:
     return f"{pubkey[:6]}..{pubkey[-4:]}" if len(pubkey) > 12 else pubkey
-
-
-def _parse_amount(text: str) -> float | None:
-    """ "100000", "100k", "1.5m", "$100,000" -> dollars."""
-    cleaned = text.lower().replace("$", "").replace(",", "").replace("_", "")
-    scale = 1.0
-    if cleaned.endswith("k"):
-        scale, cleaned = 1_000.0, cleaned[:-1]
-    elif cleaned.endswith("m"):
-        scale, cleaned = 1_000_000.0, cleaned[:-1]
-    try:
-        return float(cleaned) * scale
-    except ValueError:
-        return None
 
 
 def _sender_allowed(sender, allowed: set[int], strangers: set[int]) -> bool:
@@ -1934,11 +1966,31 @@ async def serve(
     try:
         async with aiohttp.ClientSession() as session:
             api = BotApi(session, telegram.bot_token)
-            try:
-                dropped = await poller.skip_backlog(session)
-            except PollConflict:
-                print("Another process is already polling this bot token -- is a second copy running?")
-                return 1
+            conflicts = 0
+            while True:
+                try:
+                    dropped = await poller.skip_backlog(session)
+                    break
+                except PollConflict:
+                    # The copy this one replaces may still be letting go.
+                    conflicts += 1
+                    if conflicts < 3:
+                        await asyncio.sleep(backoff)
+                        continue
+                    print("Another process is already polling this bot token -- is a second copy running?")
+                    return 1
+                except BadToken:
+                    print("Telegram does not know this bot token -- check telegram.bot_token "
+                          "in settings.yaml. @BotFather shows the current one.")
+                    return 1
+                except Exception as exc:  # noqa: BLE001 - the network may come back
+                    # A server reboots before its network is up. This ended the
+                    # process, and the service was not started again.
+                    log.warning("telegram is not reachable yet: %s -- trying again in %.0fs",
+                                notifier._redacted(describe(exc)), backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 120.0)
+            backoff = 5.0
             if dropped:
                 log.info("telegram control: ignored %d command(s) sent while it was off", dropped)
             log.info("telegram control is on (%s) for user id(s) %s",
@@ -1956,13 +2008,20 @@ async def serve(
                     log.warning("telegram: could not message %s: %s", user_id,
                                 notifier._redacted(describe(exc)))
 
+            contested = False
             while True:
                 try:
                     batch = await poller.updates(session)
-                    backoff = 5.0
+                    backoff, contested = 5.0, False
                 except PollConflict:
                     log.error("another process is polling this bot token -- is a second copy running?")
-                    await notifier.send("⚠️ Another process is polling this bot -- is a second copy running?")
+                    if not contested:  # once, not every half minute
+                        await notifier.send(
+                            "⚠️ Another copy of the bot is using this bot token, so buttons may go "
+                            "unanswered. Stop one of them. This one runs on "
+                            f"<b>{html.escape(platform.node() or 'this machine')}</b>."
+                        )
+                    contested = True
                     await asyncio.sleep(30)
                     continue
                 except asyncio.CancelledError:

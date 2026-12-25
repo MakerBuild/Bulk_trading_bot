@@ -29,27 +29,30 @@ import logging
 import random
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from bulk_api.common import Side, TimeInForce, Topic
 
 from .accounts import AccountSession, OrderRejected, SharedReconnect
 from .chaser import ChaseParams, Chaser
-from .taking import TakerExecutor
+from .taking import REMAINDER_MARGIN, TakerExecutor
 from . import autospread
 from .config import Config, ConfigError
 from .feed import MarketFeed
 from .fees import burned_usd as _burned
-from .fees import realised_for_trees
+from .fees import RunTotals
 from .hedger import Hedger, HedgeInDoubt, HedgeLimitExceeded, HedgeResult, LegRoles
 from .liquidation import LiquidationGuard, recent_liquidations
 from .marketdata import (
     epoch_seconds,
     is_tradeable,
+    min_order_size,
     round_notional,
+    round_size,
     touch_text,
     tradeable_size,
 )
-from .sizing import draw_sizes, resolve_notionals
+from .sizing import CLOSE_ROOM, draw_sizes, resolve_notionals
 from .notify import Notifier
 from .accounts import short_pubkey
 from .pairing import Group, Pairing
@@ -61,6 +64,7 @@ from .reconcile import (
     cancel_all_orders,
     flatten,
     reconcile_net,
+    sweep_dust,
     sync_positions,
 )
 from .retry import describe
@@ -174,6 +178,25 @@ TARGET_FRESHNESS_S = 30.0
 # walk of `/account`. From Tokyo the first 429 kept itself going that way: the
 # log showed the same warning every second until the run was stopped.
 TARGET_RETRY_S = 10.0
+# The run's last read of its totals, which the closing report and the menu's
+# Progress screen show from then on: how often it is tried, and how far apart.
+FINAL_READS = 3
+# Tries at closing what an exit left, before the run is halted over it.
+SWEEP_TRIES = 4
+SWEEP_PAUSE_S = 5.0
+# The least remainder worth growing to a legal order in order to close it.
+SWEEP_DUST_USD = 5.0
+# Tries at the hedge pass that ends a stopped run, and the pause between them.
+LAST_PASS_TRIES = 6
+LAST_PASS_PAUSE_S = 1.0
+# How many fills, over how long, must all have been slower than the lowest delay
+# a socket has shown before that is given up as out of date.
+FILL_DELAY_WINDOW_S = 600.0
+FILL_DELAY_FILLS = 20
+# The most it is raised by at a time. Clocks drift by far less in ten minutes; a
+# socket that has been seconds behind for that long is still behind.
+FILL_DELAY_DRIFT_S = 0.5
+FINAL_READ_WAIT_S = 4.0
 
 # "Never happened", for a monotonic timestamp. Not 0.0: on Linux the monotonic
 # clock counts from boot, and the bot starts as a service seconds after one.
@@ -182,6 +205,9 @@ TARGET_RETRY_S = 10.0
 # the first position syncs waited out windows that had never begun. Found by
 # a test suite that failed only on a freshly booted Linux VM.
 NEVER = float("-inf")
+# This machine's clock less its monotonic one, once: lateness is measured on a
+# clock nobody sets while the bot runs.
+_WALL_OFFSET_S = time.time() - time.monotonic()
 
 # A pool group whose OPEN or EXIT outruns `max_phase_minutes` is cut short
 # rather than halting the run: an open keeps what it has filled, an exit closes
@@ -252,6 +278,16 @@ class Halted(Exception):
     """Raised when a risk limit trips. Always followed by cancel + flatten."""
 
 
+@dataclass
+class _DelayFloor:
+    """The lowest delay a socket's fills have shown, and the ones since."""
+
+    lowest: float
+    slower: int = 0
+    since: float = 0.0
+    next_lowest: float = float("inf")
+
+
 class Strategy:
     def __init__(
         self,
@@ -306,11 +342,19 @@ class Strategy:
             # Every hedge slice is told to the guard, so a hedger shrunk by our
             # own correction of an over-hedge is not taken for a liquidation.
             hedger.own_orders = self.guard
+        if isinstance(chaser, TakerExecutor):
+            chaser.own_orders = self.guard
         # Set the instant a position update shows an external reduction, so
         # the response does not wait for the next reconcile tick.
         self._liquidation_seen = asyncio.Event()
         self._hedge_queue: asyncio.Queue = asyncio.Queue()
         self._stop = asyncio.Event()
+        # By socket. See `_note_fill_delay`.
+        self._fill_delays: dict[int, _DelayFloor] = {}
+        # Legs whose remainder is being swept: not hedged meanwhile.
+        self._closing_dust: set[str] = set()
+        # See `_unless_stopped`.
+        self._leftover_work: set[asyncio.Task] = set()
         # Why the stop happened, when it was asked for from outside rather than
         # reached by finishing. Distinguishes "the operator pressed stop" from
         # "the cycles ran out", which want different endings.
@@ -627,7 +671,7 @@ class Strategy:
             size = float(fill.size or 0.0)
             if size <= 0:
                 return
-            self._note_fill_delay(session, fill)
+            happened_at = time.monotonic() - self._note_fill_delay(session, fill)
 
             # A replayed fill (typically after a reconnect) must not be applied
             # to the book twice. Re-evaluating the hedge is still safe -- it is
@@ -643,7 +687,13 @@ class Strategy:
                 self._hedge_queue.put_nowait(symbol)
                 return
 
-            self.book.apply_fill(session.pubkey, symbol, is_buy, size)
+            if self.book.read_since(session.pubkey, symbol, happened_at):
+                # A read that began after this fill has already been applied,
+                # so the book has it. Added on top it was counted twice, and
+                # hedged twice. Another read says for certain; the leg waits.
+                self._mark_unread(session)
+            else:
+                self.book.apply_fill(session.pubkey, symbol, is_buy, size)
             if self._stream_lagging(session):
                 # Counted, but only for the two seconds an overlay lives: the
                 # position update that would make it permanent is ignored on
@@ -1311,9 +1361,8 @@ class Strategy:
         Counted over the PAIRING's active groups, which is the only record
         that is current at the moment of a draw. Two earlier versions were not:
 
-        `state.legs` keeps a finished group's leg on purpose -- the state file
-        is what a restart reads to find positions -- but the group is dropped
-        from `_groups` on release. Its leg then carried no side of its own:
+        `state.legs` kept a finished group's leg while the group itself was
+        dropped from `_groups` on release. Its leg then carried no side of its own:
         `_roles_for_key` used to fall through to the configured pair, whose
         side is the constant True, and now resolves it to nothing. Every
         group that had ever finished was counted, and counted as a buy.
@@ -1390,6 +1439,10 @@ class Strategy:
         A slice with no answer stays reserved against this leg, and a position
         read in the background settles it. Nothing else waits for that read.
         """
+        if roles.key in self._closing_dust:
+            # Each account is being grown and closed in one go, on its own. A
+            # hedge of the growth would undo it on the other one.
+            return HedgeResult(roles.symbol, 0.0, 0.0, False, "closing a remainder")
         if self._held_by_guard(roles):
             # The liquidation guard is deciding whether this leg was broken,
             # and it queues the leg again when it lets go.
@@ -1398,7 +1451,11 @@ class Strategy:
         def suspended() -> bool:
             # Asked again once the hedger holds the leg's lock: the guard may
             # have started on this leg while the hedge waited for it.
-            return self._hedging_suspended or self._held_by_guard(roles)
+            return (
+                self._hedging_suspended
+                or roles.key in self._closing_dust
+                or self._held_by_guard(roles)
+            )
 
         # The side the order will take, from the way it trades -- not from the
         # maker's side. They agree for every ordinary hedge, and disagree for
@@ -1667,23 +1724,42 @@ class Strategy:
                     leg.oid = None
         return True
 
-    def _note_fill_delay(self, session: AccountSession, fill) -> None:
+    def _note_fill_delay(self, session: AccountSession, fill) -> float:
         """Judge a socket by how late this fill reached us over it.
 
         Measured against the lowest delay the socket has shown, not against
         zero: this machine's clock and the exchange's differ by some fixed
-        amount, and only what is above it is lateness.
+        amount, and only what is above it is lateness. On the monotonic clock,
+        so that setting the computer's makes no difference.
+
+        The two clocks do drift apart. The lowest delay is therefore given up
+        once a good many fills, over `FILL_DELAY_WINDOW_S` or longer, have all
+        been slower than it, for the lowest of those. Not for its age alone:
+        after a long hold the first fill would have set the measure itself,
+        however late it was.
+
+        Returns how late it was, in seconds.
         """
         stamp = float(getattr(fill, "timestamp", 0) or 0)
         if stamp <= 0:
-            return
-        delay = time.time() - epoch_seconds(stamp)
-        floors = self.__dict__.setdefault("_fill_delay_floor", {})
-        client = id(session.client)
-        floor = min(floors.get(client, delay), delay)
-        floors[client] = floor
-        if delay - floor > STREAM_LAG_S:
-            self._note_stream_lag(session, f"a fill arrived {delay - floor:.1f}s late")
+            return 0.0
+        now = time.monotonic()
+        delay = now + _WALL_OFFSET_S - epoch_seconds(stamp)
+        floor = self._fill_delays.get(id(session.client))
+        if floor is None or delay <= floor.lowest:
+            floor = self._fill_delays[id(session.client)] = _DelayFloor(delay)
+        else:
+            floor.since = floor.since if floor.slower else now
+            floor.slower += 1
+            floor.next_lowest = min(floor.next_lowest, delay)
+            if floor.slower >= FILL_DELAY_FILLS and now - floor.since >= FILL_DELAY_WINDOW_S:
+                floor = self._fill_delays[id(session.client)] = _DelayFloor(
+                    min(floor.next_lowest, floor.lowest + FILL_DELAY_DRIFT_S)
+                )
+        late = delay - floor.lowest
+        if late > STREAM_LAG_S:
+            self._note_stream_lag(session, f"a fill arrived {late:.1f}s late")
+        return late
 
     def _note_stream_lag(self, session: AccountSession, why: str) -> None:
         """Distrust one socket's stream for a while, and read positions now.
@@ -2354,14 +2430,17 @@ class Strategy:
 
             await asyncio.sleep(self.config.reconcile_interval_s)
 
-    async def _reconcile_live_legs(self) -> None:
+    async def _reconcile_live_legs(self, only: set[str] | None = None) -> None:
         """Re-run the hedge rule on every live leg, as `reconcile_net` does.
 
         Through `_hedge_leg`, so a correction pulls our own orders out of its
         path like any other hedge. One leg failing does not skip the rest; a
-        hedge limit still ends the pass, because it ends the run.
+        hedge limit still ends the pass, because it ends the run. `only`
+        narrows it to those leg keys.
         """
         for roles in self._live_roles():
+            if only is not None and roles.key not in only:
+                continue
             try:
                 result = await self._hedge_leg(roles)
             except HedgeLimitExceeded:
@@ -2628,6 +2707,10 @@ class Strategy:
             await self.chaser.cancel_leg(roles, leg)
         held = abs(self.book.effective(roles.maker, roles.symbol))
         if leg.phase == Phase.OPEN:
+            # On this leg's own side. Something left on the other side by an
+            # earlier cycle is not part of what it has filled.
+            side = 1.0 if roles.maker_is_buy else -1.0
+            held = max(0.0, side * self.book.effective(roles.maker, roles.symbol))
             leg.target_size = held
             what = f"keeping the {held:g} it has filled and moving on"
         else:
@@ -2750,8 +2833,12 @@ class Strategy:
         # a split leg would have read as flat while the second and third still
         # held the shorts they opened -- the exact failure the exit roles were
         # shaped to prevent, one function further on.
+        # Either reading: the last position the exchange reported, or that plus
+        # the fills since. The first alone called a leg flat whose position
+        # update had not arrived yet.
         return all(
             abs(self.book.authoritative(pubkey, roles.symbol)) < spec.lot_size
+            and abs(self.book.effective(pubkey, roles.symbol)) < spec.lot_size
             for pubkey in roles.accounts
         )
 
@@ -2832,16 +2919,57 @@ class Strategy:
 
         if not self._stop.is_set() and not self._leg_is_flat(key):
             log.info("%s: closing residual left after the exit leg", key)
-            # This leg's accounts, not every account. `self.sessions` is the
-            # whole pool, and a sweep across it would market-close the
-            # positions of every other group trading this market -- mid-hold,
-            # from a cycle that has nothing to do with them.
-            await flatten(
-                {pubkey: self.sessions[pubkey] for pubkey in roles.accounts},
-                self.book,
-                self.feed,
-                [symbol],
-            )
+            await self._sweep_leftovers(key, roles)
+
+    async def _sweep_leftovers(self, key: str, roles) -> None:
+        """Close what an exit left on this leg's accounts, and see that it is.
+
+        The leg is over once this returns: its accounts go back to the pool and
+        nothing watches them for it any more. It used to return whether or not
+        the closing had worked. A position still there after every try halts
+        the run, which closes everything and says so.
+
+        This leg's accounts, not every account: `self.sessions` is the whole
+        pool, and a sweep across it would market-close the positions of every
+        other group trading this market, mid-hold.
+        """
+        symbol = roles.symbol
+        accounts = {pubkey: self.sessions[pubkey] for pubkey in roles.accounts}
+        if not await self._close_out(key, accounts, symbol):
+            return
+        # Too small for the exchange to take an order for, but still money on
+        # both accounts. A few cents of rounding is left alone.
+        price = self.feed.reference_price(symbol) or 0.0
+        if any(
+            abs(self.book.effective(pubkey, symbol)) * price >= SWEEP_DUST_USD
+            for pubkey in accounts
+        ):
+            self._closing_dust.add(key)
+            try:
+                try:
+                    await sweep_dust(accounts, self.book, self.feed, [symbol])
+                except Exception as exc:  # noqa: BLE001 - what is open is closed below
+                    log.error("%s: could not sweep the remainder: %s", key, describe(exc))
+                # It closes a remainder by growing it first. Where only the
+                # growing went through, there is a real position to close now.
+                await self._close_out(key, accounts, symbol)
+            finally:
+                self._closing_dust.discard(key)
+
+    async def _close_out(self, key: str, accounts: dict[str, AccountSession], symbol: str) -> bool:
+        """Close all of `symbol` on `accounts`; halt the run if it cannot be."""
+        for attempt in range(SWEEP_TRIES):
+            if attempt:
+                await asyncio.sleep(SWEEP_PAUSE_S)
+                if self._stop.is_set():
+                    return False
+            try:
+                if await flatten(accounts, self.book, self.feed, [symbol]):
+                    return True
+            except Exception as exc:  # noqa: BLE001 - tried again
+                log.error("%s: could not close what the exit left: %s", key, describe(exc))
+        self._trigger_halt(f"{key}: what its exit left open could not be closed")
+        return False
 
     # -- one leg's cycle ---------------------------------------------------
 
@@ -2927,6 +3055,21 @@ class Strategy:
             symbol, drawn, span if span is not None else cap_span,
         )
         return drawn
+
+    def _closable(self, symbol: str, size: float) -> float:
+        """`size`, or a little over the market's minimum when it is below that.
+
+        Sizes are set in coins when the run starts, and the minimum is in
+        dollars: a price that has fallen since can leave the size under it, and
+        the cycle then opened nothing and counted all the same.
+        """
+        spec = self.feed.specs.get(symbol)
+        price = self.feed.reference_price(symbol)
+        if spec is None or not price or size <= 0:
+            return size
+        if size >= min_order_size(spec, price) * REMAINDER_MARGIN:
+            return size
+        return round_size(min_order_size(spec, price) * CLOSE_ROOM + spec.lot_size, spec)
 
     def restore_groups(self) -> list[tuple[int, Group, str]]:
         """Groups that were mid-cycle when the process stopped.
@@ -3016,6 +3159,7 @@ class Strategy:
         # they are, and nothing would close them.
         leg = self.state.leg(key, group.symbol)
         leg.group_id = group_id
+        self.state.last_group_id = max(self.state.last_group_id, group_id)
         leg.maker = group.maker
         leg.takers = list(group.takers)
         leg.shares = list(group.shares)
@@ -3056,24 +3200,40 @@ class Strategy:
                 self._rebalance_due.update(group.accounts)
                 self._groups.pop(key, None)
                 self._group_ids.pop(key, None)
-                # The leg's state is kept, not dropped: a group that halted
-                # mid-cycle has positions, and the state file is what a
-                # restart reads to find them.
+                self._drop_finished_leg(key)
                 log.info("=== group %d released ===", group_id)
+
+    def _drop_finished_leg(self, key: str) -> None:
+        """Forget a leg whose group has been released: it holds nothing.
+
+        They were kept until the next run, and the whole state is serialised
+        on every tick of every leg. After a few thousand cycles that alone
+        held the event loop for seconds at a time, with fills and hedges
+        waiting behind it. One with an order it never saw cancelled is kept:
+        the id is what finds the order again.
+        """
+        leg = self.state.legs.get(key)
+        if leg is not None and not leg.stale_oids and not leg.oid:
+            del self.state.legs[key]
+            if not self.state.legs and self.state.phase != Phase.HALTED:
+                # With no legs the state's own phase is what is shown, and a
+                # resumed run had set it to the phase it resumed in.
+                self.state.phase = Phase.IDLE
 
     def _forget_finished_groups(self, keep: set[str]) -> None:
         """Drop earlier runs' finished groups, and never reuse their ids.
 
-        A finished group's leg is kept while its run lasts -- a restart reads
-        the state file to find positions -- but a leg that reached COMPLETE, or
-        never left IDLE, holds nothing, and carrying it forward only grew the
-        file by one leg per group ever drawn (serialised twice per save).
+        A leg that reached COMPLETE, or never left IDLE, holds nothing. Its own
+        run drops it as the group is released (`_drop_finished_leg`); this is
+        for what a stop, or an earlier version, left behind.
 
         Its id is still skipped: see `Pairing.skip_ids_through`.
         """
         if getattr(self, "pairing", None) is None:
             return
         ids = [leg.group_id for leg in self.state.legs.values() if leg.group_id]
+        if self.state.last_group_id:
+            ids.append(self.state.last_group_id)
         if ids:
             self.pairing.skip_ids_through(max(ids))
         finished = [
@@ -3086,6 +3246,38 @@ class Strategy:
         if finished:
             log.debug("forgot %d finished group leg(s) from earlier runs", len(finished))
             self._persist()
+
+    async def _unless_stopped(self, work, finish: bool = False):
+        """The result of `work`, or None as soon as the run is told to stop.
+
+        Every order is pulled, and on a halt every position closed, only once
+        the dispatcher has returned -- and it could be sitting in a read of
+        the trade history, with the hedge worker already gone. `finish` lets
+        the work go on in the background instead of cancelling it.
+        """
+        task = asyncio.ensure_future(work)
+        stopped = asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait({task, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if not finish:
+                task.cancel()
+            raise
+        finally:
+            stopped.cancel()
+            if not task.done():
+                self._leftover_work.add(task)
+                task.add_done_callback(self._leftover_done)
+        if task.done():
+            return task.result()
+        if not finish:
+            task.cancel()
+        return None
+
+    def _leftover_done(self, task: asyncio.Task) -> None:
+        self._leftover_work.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("after the stop: %s", describe(task.exception()))
 
     async def _dispatch_groups(self, sizes: dict[str, float]) -> None:
         """Keep up to `max_groups` groups trading until the run ends.
@@ -3151,7 +3343,7 @@ class Strategy:
                     # cancels the groups that are still trading.
                     task.result()
 
-                reached = await self._target_reached()
+                reached = await self._unless_stopped(self._target_reached())
                 if reached:
                     log.info("execution target reached: %s", reached)
                     break
@@ -3164,12 +3356,16 @@ class Strategy:
 
                 # Before a new group takes the accounts: nothing opens on them
                 # while this waits for the exchange.
-                await self._rebalance()
+                # Not cut off, only no longer waited for: a transfer on its way
+                # has to be heard out.
+                await self._unless_stopped(self._rebalance(), finish=True)
+                if self._stop.is_set():
+                    break
 
                 if (
                     self.pairing is not None
                     and not self.pairing.can_draw()
-                    and await self._stack_group(running, sizes)
+                    and await self._unless_stopped(self._stack_group(running, sizes))
                 ):
                     started += 1
                     self.state.groups_started = started
@@ -3496,6 +3692,7 @@ class Strategy:
             self._group_ids[key] = group_id
             leg = self.state.leg(key, group.symbol)
             leg.group_id = group_id
+            self.state.last_group_id = max(self.state.last_group_id, group_id)
             leg.maker = group.maker
             leg.takers = list(group.takers)
             leg.shares = list(group.shares)
@@ -3533,6 +3730,7 @@ class Strategy:
                 for key in legs:
                     self._groups.pop(key, None)
                     self._group_ids.pop(key, None)
+                    self._drop_finished_leg(key)
                 log.info("=== group %d released ===", group_id)
 
     def _next_market(self) -> str | None:
@@ -3734,7 +3932,9 @@ class Strategy:
                 # nothing left that would close them.
                 if self.config.cycles and leg.cycle_index >= self.config.cycles:
                     return
-                reached = await self._target_reached()
+                reached = await self._unless_stopped(self._target_reached())
+                if self._stop.is_set():
+                    return
                 if reached:
                     log.info("%s: execution target reached: %s", key, reached)
                     return
@@ -3753,7 +3953,7 @@ class Strategy:
                     self.title.set_cycle(self.state.cycle_index)
                 log.info("=== %s cycle %d ===", key, leg.cycle_index)
                 await self._leg_open(
-                    key, self._size_for_cycle(symbol, configured_size, key)
+                    key, self._closable(symbol, self._size_for_cycle(symbol, configured_size, key))
                 )
 
             if self._stop.is_set():
@@ -4024,8 +4224,7 @@ class Strategy:
             # no longer moved. Re-read on the same freshness clock meanwhile.
             read_at, _answer = getattr(self, "_target_answer", (NEVER, None))
             if (
-                self.config.target.measures_fills
-                and time.monotonic() - read_at >= TARGET_FRESHNESS_S
+                time.monotonic() - read_at >= TARGET_FRESHNESS_S
                 and (refreshing is None or refreshing.done())
             ):
                 refreshing = asyncio.create_task(self._refresh_totals())
@@ -4035,8 +4234,9 @@ class Strategy:
                 log.debug("could not redraw the status block: %s", describe(exc))
             await asyncio.sleep(interval_s)
 
-    async def _refresh_totals(self) -> None:
+    async def _refresh_totals(self) -> bool:
         """Re-read spend and volume for the status block, and log the cost.
+        True once they were read.
 
         Only once the run has a baseline, and only if it is still the same one
         when the read comes back. The status loop starts before recovery has
@@ -4046,22 +4246,23 @@ class Strategy:
         accounts' lifetime fees and volume one second after "$0.00".
         """
         if not self.state.has_baseline:
-            return
+            return False
         since = self.state.baseline_at
         try:
             totals = await self._read_totals()
         except Exception as exc:  # noqa: BLE001 - cosmetic
             log.debug("could not refresh the totals: %s", describe(exc))
             self._totals_failed()
-            return
+            return False
         if not self.state.has_baseline or self.state.baseline_at != since:
-            return  # the run's window moved while this was reading
+            return False  # the run's window moved while this was reading
         burned = _burned(totals.fees_usd)
         self._spread_usd = self._spread_cost(totals)
         answer = getattr(self, "_target_answer", (NEVER, None))[1]
         self._target_answer = (time.monotonic(), answer)
         self._progress = (burned, totals.qualifying_volume_usd)
         log.info("cost so far: %s", self._cost_text(burned))
+        return True
 
     async def _final_cost_report(self) -> None:
         """Read the totals once more at the end, log them, and show them.
@@ -4075,9 +4276,11 @@ class Strategy:
                 "%d streamed position(s) contradicted their fills this run and "
                 "were left to a read", self._contradicted_positions,
             )
-        if not self.config.target.measures_fills:
-            return
-        await self._refresh_totals()
+        for attempt in range(FINAL_READS):
+            if attempt:
+                await asyncio.sleep(FINAL_READ_WAIT_S)
+            if await self._refresh_totals():
+                break
         burned, volume = self._progress
         log.info(
             "run cost: %s on $%s of qualifying volume",
@@ -4124,13 +4327,56 @@ class Strategy:
         the open-positions report right after says what is left.
         """
         try:
-            await self._sync_positions(max_age_s=0.0)
-            await self._reconcile_live_legs()
+            await self._hedge_what_filled()
         except Exception as exc:  # noqa: BLE001 - reported, the run ends anyway
             log.critical(
                 "could not hedge fills that landed during the stop: %s -- "
                 "check the positions below",
                 describe(exc),
+                extra={"alert": True},
+            )
+
+    async def _hedge_what_filled(self) -> None:
+        unhedged: list[str] = []
+        problem: BaseException | None = None
+        for attempt in range(LAST_PASS_TRIES):
+            if attempt:
+                await asyncio.sleep(LAST_PASS_PAUSE_S)
+            if self._halt_reason:
+                return  # everything is about to be closed instead
+            problem = None
+            read: set[str] = set()
+            for roles in self._live_roles():
+                # Leg by leg: one read of the whole pool failed as one, and an
+                # account that had nothing to do with it left a leg unhedged.
+                try:
+                    await self._sync_positions(
+                        max_age_s=0.0,
+                        sessions=[self.sessions[p] for p in roles.accounts if p in self.sessions],
+                    )
+                    read.add(roles.key)
+                except Exception as exc:  # noqa: BLE001 - tried again below
+                    problem = exc
+            try:
+                # On the last try from the book as the stream left it, which is
+                # what every other hedge goes from: better than not at all.
+                last = attempt == LAST_PASS_TRIES - 1
+                await self._reconcile_live_legs(None if last else read)
+            except HedgeLimitExceeded as exc:
+                problem = exc
+            unhedged = [
+                roles.key for roles in self._live_roles()
+                if roles.key not in read
+                or self._waiting_on_a_read(roles)
+                or not self._leg_is_neutral(roles.key)
+            ]
+            if not unhedged or isinstance(problem, HedgeLimitExceeded):
+                break
+        if unhedged:
+            log.critical(
+                "could not make sure %s is hedged after the stop%s -- check the positions below",
+                ", ".join(unhedged),
+                f": {describe(problem)}" if problem is not None else "",
                 extra={"alert": True},
             )
 
@@ -4205,7 +4451,7 @@ class Strategy:
             legs = [asyncio.create_task(self._dispatch_groups(sizes))]
             await self._until_legs_finish(legs, supervisor, worker)
 
-            if self._stop_requested:
+            if self._stop_requested and not self._halt_reason:
                 # The legs left their loops without reaching the end of a phase,
                 # so whatever was resting is still resting. Pull it: an order
                 # left working after the bot exits fills with nothing watching,
@@ -4215,11 +4461,12 @@ class Strategy:
                 )
                 await self._wind_down()
 
+            if self._halt_reason:
+                # Nothing before this: positions are open until it is handled.
+                raise Halted(self._halt_reason)
+
             # Before the baseline is cleared: the totals are read from it.
             await self._final_cost_report()
-
-            if self._halt_reason:
-                raise Halted(self._halt_reason)
 
             # Reached the end on its own terms, so the goal is spent and the
             # next start measures a new one. Kept after a stop or a halt
@@ -4231,6 +4478,7 @@ class Strategy:
 
         except Halted as exc:
             await self._emergency_stop(str(exc))
+            await self._final_cost_report()
             raise
         except asyncio.CancelledError:
             log.warning("interrupted -- cancelling strategy orders")
@@ -4281,10 +4529,9 @@ class Strategy:
         degrades to an empty string and the cycle notification simply omits it.
         """
         target = self.config.target
-        if not target.measures_fills:
-            return ""
         read_at, _answer = getattr(self, "_target_answer", (NEVER, None))
-        if time.monotonic() - read_at < TARGET_FRESHNESS_S:
+        if time.monotonic() - read_at < TARGET_FRESHNESS_S or not self.state.has_baseline:
+            # Without a baseline the run is over, and its last read stands.
             # The target check read it moments ago. This ran after every
             # group's cycle and walked every account's whole fill history each
             # time, around the cache that exists for exactly that cost -- and
@@ -4366,7 +4613,7 @@ class Strategy:
     async def _read_totals(self):
         """The fill history, read without stopping everything else.
 
-        `realised_for_trees` is synchronous `requests`, and this is called from
+        `RunTotals.update` is synchronous `requests`, and this is called from
         inside the event loop -- between cycles, and once at the start of a run.
         Called directly it froze the loop for the length of the walk: measured
         at 2.9-3.8s against a 575-fill account, during which the chaser placed
@@ -4381,16 +4628,17 @@ class Strategy:
         # those two are two of a hundred and ten, so a volume or burn target
         # would have counted a fiftieth of the trading and never been reached.
         #
-        # Counted from the baseline's moment, not as a lifetime total with the
-        # baseline's lifetime total subtracted. The history walk stops at a
-        # page cap; past it both totals stop growing and their difference
-        # stops meaning anything -- an account past 20,000 fills could never
-        # reach its target, or reached it at once.
-        since = self.state.baseline_at if self.state.has_baseline else None
-        return await asyncio.to_thread(
-            realised_for_trees, self.master.http, self._trees(),
-            since_ms=since * 1000 if since else None,
-        )
+        # Counted from the baseline's moment, and added up as the run goes
+        # rather than read again from its start: see `RunTotals`.
+        since_ms = self.state.baseline_at * 1000
+        counted = getattr(self, "_run_totals", None)
+        if counted is None or counted.since_ms != since_ms:
+            counted = self._run_totals = RunTotals(since_ms, self.state.run_totals)
+        totals = await asyncio.to_thread(counted.update, self.master.http, self._trees())
+        if self.state.baseline_at * 1000 == since_ms:
+            # Written out with the next save, which every phase makes.
+            self.state.run_totals = counted.to_dict()
+        return totals
 
     def _trees(self) -> list[list[str]]:
         """The run's accounts, grouped by the key that signs for them.
@@ -4423,8 +4671,7 @@ class Strategy:
         as zero would compare this run against the account's whole lifetime and
         stop immediately, which is the bug this replaces.
         """
-        target = self.config.target
-        if not target.measures_fills or self.state.has_baseline:
+        if self.state.has_baseline:
             return
         # A moment, not a snapshot of totals: the history is read from here
         # on (see `_read_totals`). No read is needed to take it, so there is
@@ -4504,11 +4751,6 @@ class Strategy:
                 volume,
                 target.volume_usd,
                 totals.self_trade_volume_usd,
-            )
-        if getattr(totals, "truncated", False):
-            log.warning(
-                "the fill history walk stopped at its page cap -- the progress "
-                "above may be short of the real figure"
             )
         return None
 

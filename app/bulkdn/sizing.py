@@ -234,6 +234,12 @@ def resolve_notionals(
 MARGIN_HEADROOM = 0.8
 
 
+# How far above the market's minimum order a position is opened. Under the
+# minimum it can no longer be closed, and the minimum is in dollars: a position
+# opened at exactly $50 was stuck after the first tick down.
+CLOSE_ROOM = 1.2
+
+
 def plan_sizes(
     *,
     legs: list,
@@ -315,6 +321,17 @@ def plan_sizes(
                 f"or fund the accounts."
             )
         notional = size * price
+        roomy = min_order_size(spec, price) * CLOSE_ROOM
+        if notional >= spec.min_notional and size < roomy:
+            # At the bare minimum a small fall in the price makes the position
+            # one no order can close. Opened a little larger where the margin
+            # carries it.
+            roomy = round_size(roomy + spec.lot_size, spec)
+            others = sum(margin_for(o, o.size * scale) for o in legs if o is not leg)
+            if others + margin_for(leg, roomy) <= smallest * MARGIN_HEADROOM:
+                log.info("%s: opening $%.2f rather than $%.2f, so that it can still be "
+                         "closed if the price falls", leg.symbol, roomy * price, notional)
+                size, notional = roomy, roomy * price
         if notional < spec.min_notional:
             raise InsufficientMargin(
                 f"{leg.symbol}: the affordable size {size:g} is ${notional:,.2f}, "

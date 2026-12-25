@@ -22,6 +22,7 @@ progress.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -482,6 +483,120 @@ def realised_for_account(
                     user, max_pages, limit,
                 )
     return total
+
+
+# How far back of the newest row counted each read of a run looks again, for
+# one that reached the history late.
+RECHECK_MS = 10 * 60 * 1000.0
+
+
+class RunTotals:
+    """What a run has cost so far, added up as it goes.
+
+    The exchange keeps only each account's latest five thousand or so fills. A
+    run counted by reading its history from the start therefore stopped growing
+    after a day or two of trading: each new fill pushed an old one out, so the
+    status showed a few days' cost as the run's, and a volume or burn target
+    beyond that was never reached. Here every fill is added once, soon after it
+    happens, and stays counted when the exchange has forgotten it.
+
+    `to_dict` goes into the state file, so a restarted run carries on from it.
+    """
+
+    def __init__(self, since_ms: float, saved: dict | None = None):
+        self.since_ms = since_ms
+        self.total = Realised()
+        # user -> time of the newest row counted, and the time up to which
+        # nothing is looked at again.
+        self._newest: dict[str, float] = {}
+        self._floor: dict[str, float] = {}
+        # user -> rows counted after that floor, by trade, with their times.
+        self._counted: dict[str, dict] = {}
+        # Two readers at once would each add the same new rows.
+        self._lock = threading.Lock()
+        # What `to_dict` answers, made at the end of each read. The event loop
+        # asks for it, and a lock held for the length of a walk over every
+        # account would stop everything else until that walk was done.
+        self._saved: dict = {}
+        if saved and saved.get("since_ms") == since_ms:
+            self.total = Realised(
+                fills=int(saved.get("fills") or 0),
+                base_by_symbol={k: float(v) for k, v in (saved.get("base_by_symbol") or {}).items()},
+                **{name: float(saved.get(name) or 0.0) for name in _SAVED},
+            )
+            self._newest = {user: float(t) for user, t in (saved.get("newest_ms") or {}).items()}
+            self._floor = dict(self._newest)
+        self._save()
+
+    def to_dict(self) -> dict:
+        return self._saved
+
+    def _save(self) -> None:
+        self._saved = {
+            "since_ms": self.since_ms, "fills": self.total.fills,
+            "base_by_symbol": {k: v for k, v in self.total.base_by_symbol.items() if abs(v) > 1e-12},
+            "newest_ms": dict(self._newest),
+            **{name: getattr(self.total, name) for name in _SAVED},
+        }
+
+    def update(self, http, trees: Sequence[Sequence[str]], until_ms: float | None = None) -> Realised:
+        """Add every fill made since the last call, and return the totals."""
+        with self._lock:
+            ours = {user for accounts in trees for user in accounts}
+            try:
+                for accounts in trees:
+                    for user in accounts:
+                        self._add(http, user, set(accounts), ours, until_ms)
+            finally:
+                self._save()
+            return self.total
+
+    def _add(self, http, user: str, tree: set[str], ours: set[str], until_ms: float | None) -> None:
+        # Before the run began is `since_ms` itself excluded; a floor is
+        # the time of a row already counted.
+        floor = self._floor.get(user)
+        counted = self._counted.setdefault(user, {})
+        fresh: dict = {}
+        cursor = None
+        for _ in range(20):
+            rows, cursor = fills_page(http, user, 1000, cursor)
+            times = [_row_time_ms(row) for row in rows]
+            for row, t in zip(rows, times, strict=True):
+                if t is not None and (t < self.since_ms or (floor is not None and t <= floor)):
+                    continue
+                if t is not None and until_ms is not None and t > until_ms:
+                    continue
+                key = _trade_key(row)
+                if key not in counted:
+                    fresh[key] = (t, row)
+            known = [t for t in times if t is not None]
+            start = self.since_ms if floor is None else floor
+            newest_first = len(known) >= 2 and known[0] >= known[-1]
+            if not cursor or not rows or (newest_first and known[-1] < start):
+                break
+        # Only now, with the account read to the end: a page that failed half
+        # way must leave nothing half counted.
+        part = Realised.from_fills([row for _t, row in fresh.values()], tree, user=user)
+        # A trade between two of ours is in both histories. Its fees are both
+        # ours; its volume is counted once, in the taker's.
+        for _t, row in fresh.values():
+            if row.get("maker") == user != row.get("taker") and row.get("taker") in ours:
+                notional = float(row.get("amount") or 0.0) * float(row.get("price") or 0.0)
+                part.volume_usd -= notional
+                if row.get("taker") in tree:
+                    part.self_trade_volume_usd -= notional
+        self.total = self.total + part
+        counted.update({key: t for key, (t, _row) in fresh.items()})
+        times = [t for t, _row in fresh.values() if t is not None]
+        if times:
+            self._newest[user] = max(self._newest.get(user, 0.0), *times)
+            self._floor[user] = max(floor or 0.0, self._newest[user] - RECHECK_MS)
+            self._counted[user] = {
+                key: t for key, t in counted.items() if t is None or t > self._floor[user]
+            }
+
+
+_SAVED = ("fees_usd", "volume_usd", "self_trade_volume_usd", "cash_usd")
 
 
 def realised_for_tree(http, accounts: list[str], **kwargs) -> Realised:

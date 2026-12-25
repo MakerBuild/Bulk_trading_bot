@@ -281,10 +281,18 @@ def _stop_conditions(config: Config) -> str:
     return f"stops at {', '.join(limits[:-1])} or {limits[-1]}, whichever comes first"
 
 
+def _traded(config: Config) -> str:
+    """What the next run trades. Auto-spread picks; its `markets:` only size."""
+    if config.mode == "auto-spread":
+        kind = {"tradfi": "TradFi ", "crypto": "crypto "}.get(config.auto_spread.markets, "")
+        return f"the narrowest-spread {kind}market at each new cycle"
+    return ", ".join(leg.symbol for leg in config.active_legs)
+
+
 def _start(config: Config) -> None:
     # Named here because the mode can also come from the command line, so the
     # settings file is not proof of what this run will trade.
-    print(f"\n  {config.mode}: {', '.join(leg.symbol for leg in config.active_legs)}")
+    print(f"\n  {config.mode}: {_traded(config)}")
     print(f"  {_stop_conditions(config)}")
     print("\n  1. dry run  -- connects and logs, submits nothing")
     print("  2. live     -- REAL FUNDS")
@@ -296,7 +304,7 @@ def _start(config: Config) -> None:
         asyncio.run(cmd_run(config, dry_run=True))
     elif choice == "2":
         if _confirm(f"Start LIVE trading, {config.mode} mode, on "
-                    f"{', '.join(leg.symbol for leg in config.active_legs)}: "
+                    f"{_traded(config)}: "
                     f"{_stop_conditions(config)}; "
                     f"{config.hold_minutes} min hold per cycle."):
             asyncio.run(cmd_run(config, dry_run=False))
@@ -1079,9 +1087,10 @@ def _accounts_menu(
         if choice == "1":
             _create_subaccount(config)
         elif choice == "2":
-            _balance_subaccounts(config)
+            # Under the lock: moving margin takes it from under a run's positions.
+            _locked("menu: balance", _balance_subaccounts)(config)
         elif choice == "3":
-            _collect_to_master(config)
+            _locked("menu: collect", _collect_to_master)(config)
         elif choice == "4":
             _encrypt_key(config)
             state = _key_state(PRIVATE_KEY_FILE)
@@ -1355,7 +1364,7 @@ def _edit_target(config: Config, config_path: str, key: str, label: str) -> None
     if not raw:
         return
     try:
-        value = float(raw)
+        value = tg_settings.number(raw)
         # `inf` and `nan` parse as floats. inf crashed `_render_number` on
         # the way to the file; nan passed `< 0` and would have been written
         # as a target that no progress ever reaches or exceeds.
@@ -2127,7 +2136,7 @@ def _markets(config: Config, config_path: str) -> None:
 
 def _print_run(
     title: str, http, trees, config: Config,
-    started: float, ended: float | None, *, with_targets: bool,
+    started: float, ended: float | None, *, with_targets: bool, saved: dict | None = None,
 ) -> None:
     """One run's spend, split the way the run screen splits it.
 
@@ -2138,12 +2147,12 @@ def _print_run(
     """
     import datetime
 
-    from .fees import burned_usd, realised_for_trees
+    from .fees import RunTotals, burned_usd
 
-    run = realised_for_trees(
-        http, [tree.accounts for tree in trees],
-        since_ms=started * 1000,
-        until_ms=ended * 1000 if ended else None,
+    # From what the run itself counted, with whatever was traded since: the
+    # exchange may have forgotten its first fills.
+    run = RunTotals(started * 1000, saved).update(
+        http, [tree.accounts for tree in trees], until_ms=ended * 1000 if ended else None,
     )
     prices = {}
     for symbol, base in run.base_by_symbol.items():
@@ -2193,6 +2202,7 @@ def _target_progress(config: Config) -> None:
     figure is what made a finished target look permanent.
     """
     from .fees import account_fee_tier, burned_usd, fee_state, realised_for_trees
+    from .weekly import lifetime_fees
     from .state import StateStore
 
     trees = _trees(config)
@@ -2200,9 +2210,21 @@ def _target_progress(config: Config) -> None:
     totals = realised_for_trees(http, [tree.accounts for tree in trees])
     state = StateStore(config.state_file).load()
 
+    read = burned_usd(totals.fees_usd)
+    try:
+        burned = lifetime_fees(config.http_url, [user for tree in trees for user in tree.accounts])
+    except Exception as exc:  # noqa: BLE001 - the rest of the screen still stands
+        log.warning("lifetime fees could not be read: %s", describe(exc))
+        burned = read
+
     print(f"\n  fills {totals.fills}")
     print("\n  ALL TIME")
-    print(f"    burned        ${burned_usd(totals.fees_usd):,.4f}")
+    print(f"    burned        ${burned:,.4f}")
+    if burned - read > 0.01:
+        # The fills are what volume is counted from, and only the latest few
+        # thousand of each account come back. The fees are its own total.
+        print(f"    below: only the latest trades, which paid ${read:,.2f} of it --")
+        print("    the exchange no longer returns the earlier ones")
     print(f"    volume        ${totals.volume_usd:,.2f}")
     print(f"    self-trades   ${totals.self_trade_volume_usd:,.2f}  (between your own accounts)")
     print(f"    qualifying    ${totals.qualifying_volume_usd:,.2f}  (referral window)")
@@ -2215,12 +2237,13 @@ def _target_progress(config: Config) -> None:
     if state.has_baseline:
         _print_run(
             "CURRENT RUN  (unfinished -- the next start resumes it)",
-            http, trees, config, state.baseline_at, None, with_targets=True,
+            http, trees, config, state.baseline_at, None, with_targets=True, saved=state.run_totals,
         )
     if state.last_run_started_at > 0.0:
         _print_run(
             "LAST RUN", http, trees, config,
             state.last_run_started_at, state.last_run_ended_at, with_targets=False,
+            saved=state.last_run_totals,
         )
     elif not state.has_baseline:
         print("\n  LAST RUN\n    none recorded yet -- shown after the next run ends")

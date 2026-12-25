@@ -39,6 +39,7 @@ from .referral import check_access as check_referral_access
 from .window import WindowTitle
 from .impact import ImpactBook
 from .hedger import Hedger
+from .marketdata import min_order_size, round_size
 from .pairing import Pairing
 from .positions import PositionBook
 from . import lock
@@ -139,6 +140,44 @@ def set_log_level(level: str) -> None:
     logging.getLogger().setLevel(getattr(logging, level.upper(), logging.INFO))
 
 
+class _LogFile(logging.handlers.RotatingFileHandler):
+    """logs.txt, kept writing when it cannot be rotated.
+
+    Windows refuses to rename a file another window holds open, a second copy
+    of the bot's menu for one. The handler then lost every line from there on;
+    now it carries on in the full file and tries again later.
+    """
+
+    RETRY_S = 60.0
+    _not_before = 0.0
+
+    @property
+    def _aside(self) -> str:
+        return self.baseFilename + ".turning"
+
+    def shouldRollover(self, record) -> bool:  # noqa: N802 - logging's own name
+        return time.monotonic() >= self._not_before and bool(super().shouldRollover(record))
+
+    def doRollover(self) -> None:  # noqa: N802
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        try:
+            # Asked of the file that is likely to refuse first: the older logs
+            # must not move up a place for a turn that then does not happen.
+            os.replace(self.baseFilename, self._aside)
+            os.replace(self._aside, self.baseFilename)
+            super().doRollover()
+        except OSError:
+            self._not_before = time.monotonic() + self.RETRY_S
+        finally:
+            if os.path.exists(self._aside):
+                with contextlib.suppress(OSError):
+                    os.replace(self._aside, self.baseFilename)
+            if self.stream is None:
+                self.stream = self._open()
+
+
 def configure_logging(level: str, log_file: str | None = LOG_FILE) -> None:
     """Log to the console, and to `log_file` alongside it.
 
@@ -181,7 +220,7 @@ def configure_logging(level: str, log_file: str | None = LOG_FILE) -> None:
     root.addHandler(console)
     if log_file:
         try:
-            handler = logging.handlers.RotatingFileHandler(
+            handler = _LogFile(
                 log_file,
                 maxBytes=LOG_MAX_BYTES,
                 backupCount=LOG_BACKUPS,
@@ -717,6 +756,7 @@ class Runtime:
             account = session.full_account().get("margin") or {}
             margin[session.name] = float(account.get("availableMargin") or 0.0)
 
+        self._clamp_leverage(legs)
         if self.config.mode == "auto-spread":
             if self.config.auto_spread.markets_per_cycle == 2:
                 # A pair holds two markets at once on every account, so each
@@ -724,6 +764,7 @@ class Runtime:
                 margin = {name: value / 2 for name, value in margin.items()}
                 log.info("sizing: pairs -- each market against half of each account's margin")
             self._size_each(legs, prices, margin)
+            self._cap_to_position_limit(legs, prices)
             return
 
         plan = plan_sizes(
@@ -739,6 +780,7 @@ class Runtime:
             # The per-order cap must come down with the leg, or it stops
             # capping anything.
             leg.max_order_size = min(leg.max_order_size, sized.actual)
+        self._cap_to_position_limit(legs, prices)
 
         # Named, because with a pool the interesting figure is which account
         # is holding everyone back, and a list of ten is read by nobody.
@@ -750,6 +792,41 @@ class Runtime:
             thinnest,
             f"{margin[thinnest]:,.2f}",
         )
+
+    def _clamp_leverage(self, legs: list) -> None:
+        """Cut each leg's leverage to its market's own ceiling, as the settings
+        screen says it is. Before sizing, which reckons margin with it."""
+        for leg in legs:
+            ceiling = self.feed.specs[leg.symbol].max_leverage
+            if leg.leverage is not None and ceiling and leg.leverage > ceiling:
+                log.warning("%s: leverage %g cut to %g, the most the market allows",
+                            leg.symbol, leg.leverage, ceiling)
+                leg.leverage = ceiling
+
+    def _cap_to_position_limit(self, legs: list, prices: dict) -> None:
+        """Keep every position below `risk.max_position_usd`.
+
+        A size above it used to be opened as asked, and then the risk check
+        halted the run and closed everything at market.
+        """
+        limit = self.config.risk.openable_usd
+        for leg in legs:
+            price = prices.get(leg.symbol) or 0.0
+            if not leg.enabled or leg.size * price <= limit:
+                continue
+            spec = self.feed.specs[leg.symbol]
+            capped = round_size(limit / price, spec)
+            if capped < min_order_size(spec, price):
+                raise ConfigError(
+                    f"risk.max_position_usd ({self.config.risk.max_position_usd:g}) is too low to "
+                    f"open the smallest order in {leg.symbol}"
+                )
+            log.warning(
+                "%s: size cut from $%s to $%s to stay below risk.max_position_usd",
+                leg.symbol, f"{leg.size * price:,.0f}", f"{capped * price:,.0f}",
+            )
+            leg.size = capped
+            leg.max_order_size = min(leg.max_order_size, capped)
 
     def _size_each(self, legs: list, prices: dict, margin: dict) -> None:
         """Auto-spread's sizing: every market against the margin on its own.
@@ -811,9 +888,8 @@ class Runtime:
         afterwards, so each account is set explicitly rather than assuming the
         child inherited anything.
 
-        Only what differs is sent, and the exchange's own per-market ceiling
-        from /exchangeInfo is checked first -- asking for more than a market
-        allows is a config error, not something to discover from a rejection.
+        Only what differs is sent. `_clamp_leverage` has already cut each to
+        the most its market allows.
         """
         wanted = {
             leg.symbol: leg.leverage
@@ -822,13 +898,6 @@ class Runtime:
         }
         if not wanted:
             return
-
-        for symbol, value in wanted.items():
-            ceiling = self.feed.specs[symbol].max_leverage
-            if ceiling and value > ceiling:
-                raise ConfigError(
-                    f"legs leverage {value} exceeds {symbol}'s maximum of {ceiling}"
-                )
 
         for session in self.pool:
             current = current_leverage(session.full_account())
@@ -1775,6 +1844,10 @@ def _ready(config: Config, log_level: str | None) -> None:
     ratelimit.install(config.http_url)
 
 
+# Telegram control ended by an error of its own: the service starts it again.
+EXIT_CRASHED = 70
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1897,6 +1970,12 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         log.warning("interrupted")
         return 130
+    except Exception:
+        # Not 1, which tells the service there is a setting to fix first.
+        if args.command != "telegram":
+            raise
+        log.exception("telegram control stopped on an unexpected error")
+        return EXIT_CRASHED
     finally:
         if locked:
             lock.release()

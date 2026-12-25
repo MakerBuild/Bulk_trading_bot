@@ -144,6 +144,9 @@ async def test_a_button_is_spent_by_its_first_press():
     ask = await h.say("🛑 Close all")
     await h.c.press(button(ask, "✅"))
     await h.settle()
+    # A second tap repeats the answer and closes nothing again.
+    assert "Closing" in (await h.c.press(button(ask, "✅"))).text
+    h.now += tc.REPEAT_TAP_S + 1
     assert "expired" in (await h.c.press(button(ask, "✅"))).text
     assert h.closes == [False]
 
@@ -323,11 +326,13 @@ def test_buttons_render_as_telegram_markup():
 
 
 def test_amounts_are_read_the_way_people_type_them():
-    assert tc._parse_amount("100000") == 100_000
-    assert tc._parse_amount("100k") == 100_000
-    assert tc._parse_amount("$1,500") == 1_500
-    assert tc._parse_amount("1.5m") == 1_500_000
-    assert tc._parse_amount("lots") is None
+    amount = tc.tg_settings.amount
+    assert amount("100000") == 100_000
+    assert amount("100k") == 100_000
+    assert amount("$1,500") == 1_500
+    assert amount("1.5m") == 1_500_000
+    assert amount("1,5m") == 1_500_000
+    assert amount("lots") is None and amount("-5") is None
 
 
 # -- who is answered ---------------------------------------------------------------------

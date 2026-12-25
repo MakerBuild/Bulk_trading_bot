@@ -128,7 +128,19 @@ rem deleted this file on write, twice, while it did that.
         set "ALL_PROXY=!BOT_PROXY!"
     )
 
+    rem A first update that never reached GitHub leaves a .git with no commit
+    rem in it. That is still an unzipped copy, and is started over as one.
+    set "CLONED="
     if exist ".git" (
+        set "CLONED=1"
+        git rev-parse --git-dir >nul 2>&1
+        if not errorlevel 1 (
+            git rev-parse --quiet --verify HEAD >nul 2>&1
+            if errorlevel 1 set "CLONED="
+        )
+    )
+
+    if defined CLONED (
         rem -- cloned copy: fetch, then merge -----------------------------
         rem
         rem Deliberately not `git pull`. A pull fails for two unrelated

@@ -236,6 +236,7 @@ def test_the_margin_plan_sees_every_account(monkeypatch):
         lot_size = 1e-06
         min_notional = 1.0
         tick_size = 0.01
+        max_leverage = 50.0
 
     class Feed:
         specs = {BTC: Spec()}

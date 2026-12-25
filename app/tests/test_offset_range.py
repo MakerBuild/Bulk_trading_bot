@@ -114,8 +114,10 @@ async def test_a_resumed_group_does_not_redraw_its_offset():
     obj.state = StrategyState()
     obj._persist = lambda: None
 
+    seen = []
+
     async def ran(key, size, once=False):
-        return None
+        seen.append(obj.state.leg(key).offset_bps)
 
     obj._run_leg = ran
 
@@ -126,7 +128,7 @@ async def test_a_resumed_group_does_not_redraw_its_offset():
 
     await obj._run_group(7, group, 0.01)
 
-    assert obj.state.leg(key).offset_bps == 1.9
+    assert seen == [1.9]
 
 
 async def test_a_fresh_group_still_draws_one():
@@ -137,16 +139,17 @@ async def test_a_fresh_group_still_draws_one():
     obj.state = StrategyState()
     obj._persist = lambda: None
 
+    seen = []
+
     async def ran(key, size, once=False):
-        return None
+        seen.append(obj.state.leg(key).offset_bps)
 
     obj._run_leg = ran
 
-    key = obj.group_key(8, BTC)
     group = Group(BTC, maker="m", takers=("t",), shares=(1.0,),
                   maker_is_buy=True)
 
     await obj._run_group(8, group, 0.01)
 
-    drawn = obj.state.leg(key).offset_bps
+    (drawn,) = seen
     assert drawn is not None and 1.5 <= drawn <= 2.5

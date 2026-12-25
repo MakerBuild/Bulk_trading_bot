@@ -120,6 +120,9 @@ class PositionBook:
     # about whether the next one lags, while a stream update a moment ago is
     # exactly what a lagging answer would write over. See `READ_LAG_S`.
     _streamed_at: dict[Key, float] = field(default_factory=dict)
+    # When the read last WRITTEN to each key was sent. A read that skipped the
+    # key says nothing about it.
+    _read_as_of: dict[Key, float] = field(default_factory=dict)
     # Keys whose last read could not be applied because a fill had arrived
     # after it was sent. See `apply_read`.
     _awaiting_read: set[Key] = field(default_factory=set)
@@ -314,9 +317,14 @@ class PositionBook:
                 continue
             self._authoritative[key] = size
             self._position_at[key] = now
+            self._read_as_of[key] = requested_at
             self._overlays.pop(key, None)
             self._awaiting_read.discard(key)
         return skipped
+
+    def read_since(self, account: str, symbol: str, moment: float) -> bool:
+        """Whether this position was written from a read sent after `moment`."""
+        return self._read_as_of.get((account, symbol), float("-inf")) > moment
 
     def awaiting_read(self) -> bool:
         """Whether a fill is waiting on a read sent after it to be confirmed."""

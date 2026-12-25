@@ -151,6 +151,9 @@ class StrategyState:
     # which cannot be true of any run.
     baseline_self_trade_usd: float = 0.0
     baseline_at: float = 0.0
+    # What the run has cost so far (`fees.RunTotals.to_dict`). The exchange
+    # forgets a busy run's first fills long before the run is over.
+    run_totals: dict = field(default_factory=dict)
     # When the run now under way began, and how many groups it has started.
     # `cycles` is judged against `groups_started`, and `cycle_index` counts
     # the groups it has finished. Persisted for the same reason as the
@@ -160,12 +163,16 @@ class StrategyState:
     # baseline, when a run ends on its own terms or is flattened.
     run_started_at: float = 0.0
     groups_started: int = 0
+    # The highest id any group has had. A finished group's leg is dropped, and
+    # its id is not to be given to another.
+    last_group_id: int = 0
     # The window of the last run that ENDED, as epoch seconds. Kept when the
     # run's own counts are cleared, so the Progress screen can still say what
     # that run cost after it is over -- the counts it used to read from were
     # cleared at exactly that moment, and it said "not started".
     last_run_started_at: float = 0.0
     last_run_ended_at: float = 0.0
+    last_run_totals: dict = field(default_factory=dict)
 
     def remember_run(self, now: float) -> None:
         """Record the run that is ending, before its counts are cleared."""
@@ -173,6 +180,7 @@ class StrategyState:
         if started > 0.0:
             self.last_run_started_at = started
             self.last_run_ended_at = now
+            self.last_run_totals = self.run_totals
 
     @property
     def has_baseline(self) -> bool:
@@ -183,6 +191,7 @@ class StrategyState:
         self.baseline_volume_usd = 0.0
         self.baseline_self_trade_usd = 0.0
         self.baseline_at = 0.0
+        self.run_totals = {}
         self.run_started_at = 0.0
 
     def begin_run(self, now: float) -> bool:
@@ -268,8 +277,11 @@ class StrategyState:
             baseline_at=float(data.get("baseline_at", 0.0)),
             run_started_at=float(data.get("run_started_at", 0.0)),
             groups_started=int(data.get("groups_started", 0)),
+            last_group_id=int(data.get("last_group_id", 0)),
             last_run_started_at=float(data.get("last_run_started_at", 0.0)),
             last_run_ended_at=float(data.get("last_run_ended_at", 0.0)),
+            run_totals=dict(data.get("run_totals") or {}),
+            last_run_totals=dict(data.get("last_run_totals") or {}),
         )
 
 

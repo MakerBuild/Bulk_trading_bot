@@ -104,16 +104,24 @@ def totals(monkeypatch):
     """Replace the fill-history read with the number under test."""
     from bulkdn import strategy as strategy_module
 
-    def fake(http, trees, since_ms=None):
-        fake.reads += 1
-        fake.since_ms = since_ms
-        return fake.value
+    class Fake:
+        reads = 0
+        since_ms = None
 
-    fake.reads = 0
-    fake.since_ms = None
+    class Counted:
+        def __init__(self, since_ms, saved=None):
+            self.since_ms = since_ms
 
-    monkeypatch.setattr(strategy_module, "realised_for_trees", fake)
-    return fake
+        def update(self, http, trees):
+            Fake.reads += 1
+            Fake.since_ms = self.since_ms
+            return Fake.value
+
+        def to_dict(self):
+            return {"since_ms": self.since_ms}
+
+    monkeypatch.setattr(strategy_module, "RunTotals", Counted)
+    return Fake
 
 
 async def reached(target_usd, fees_usd, totals, *, baseline=0.0):

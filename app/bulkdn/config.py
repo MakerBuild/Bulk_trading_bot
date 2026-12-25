@@ -252,6 +252,12 @@ class RiskConfig:
     # with no curve published.
     max_hedge_impact_bps: float = 0.0
 
+    @property
+    def openable_usd(self) -> float:
+        """The largest position the bot opens. A tenth below the limit that
+        halts: the size is set in coins, and the price goes on moving."""
+        return self.max_position_usd * 0.9
+
     def validate(self) -> None:
         if self.max_net_exposure_usd <= 0:
             raise ConfigError("risk.max_net_exposure_usd must be > 0")

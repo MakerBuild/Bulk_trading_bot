@@ -95,6 +95,13 @@ class TelegramConfig:
         return bool(self.bot_token and self.user_ids)
 
 
+# The pauses before each further try of a message that did not go through.
+_RETRY_S = (5.0, 15.0, 30.0, 60.0, 120.0)
+# Those tries, held here: the loop itself keeps only a weak reference, and the
+# notifier of a run is gone before the last of them. They outlive `drain`.
+_RETRIES: set[asyncio.Task] = set()
+
+
 class Notifier:
     """Sends run events to Telegram, or does nothing when unconfigured."""
 
@@ -210,6 +217,36 @@ class Notifier:
         words matter more than its bold, so it is sent again without
         formatting: tags stripped, entities turned back into characters.
         """
+        wait = await self._attempt(session, user_id, text, proxy=proxy)
+        if wait is not None:
+            # In the background: some callers are about to trade.
+            task = asyncio.get_running_loop().create_task(self._again(user_id, text, wait))
+            _RETRIES.add(task)
+            task.add_done_callback(_RETRIES.discard)
+
+    async def _again(self, user_id: int, text: str, wait: float | None) -> None:
+        """Send a message that failed until it goes through, for a few minutes.
+
+        A lost one could be the halt, or "close it by hand" -- and a halt for a
+        lost connection is sent exactly while the connection is lost.
+        """
+        for pause in _RETRY_S:
+            await asyncio.sleep(max(wait or 0.0, pause))
+            try:
+                async with aiohttp.ClientSession() as session:
+                    wait = await self._attempt(session, user_id, text, proxy=telegram_proxy())
+            except Exception as exc:  # noqa: BLE001 - e.g. no session could be opened
+                log.warning("telegram retry failed: %s", self._redacted(describe(exc)))
+                continue
+            if wait is None:
+                return
+        log.warning("a telegram message to %s could not be delivered", user_id)
+
+    async def _attempt(
+        self, session: aiohttp.ClientSession, user_id: int, text: str, *, proxy: str | None = None
+    ) -> float | None:
+        """Send once. None when done with it, sent or refused for good; else the
+        seconds to wait before trying again."""
         try:
             payload = await self._post(session, user_id, text, html_mode=True, proxy=proxy)
             if not payload.get("ok") and _parse_refused(payload):
@@ -226,10 +263,16 @@ class Notifier:
                     "telegram rejected message to %s: %s",
                     user_id, self._redacted(str(payload)),
                 )
+                code = int(payload.get("error_code") or 0)
+                if code == 429 or code >= 500:
+                    asked = (payload.get("parameters") or {}).get("retry_after")
+                    return float(asked or 0.0)
+            return None
         except Exception as exc:  # noqa: BLE001 - one bad recipient must not stop the rest
             log.warning(
                 "telegram send to %s failed: %s", user_id, self._redacted(describe(exc))
             )
+            return 0.0
 
     async def _post(
         self,

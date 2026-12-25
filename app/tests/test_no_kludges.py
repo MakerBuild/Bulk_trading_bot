@@ -36,12 +36,12 @@ def test_the_fill_history_is_read_off_the_event_loop():
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if name == "realised_for_trees":
+            if name in ("realised_for_trees", "update") and "counted" in source.splitlines()[node.lineno - 1]:
                 line = source.splitlines()[node.lineno - 1]
                 if "to_thread" not in line:
                     direct.append(node.lineno)
     assert not direct, (
-        f"strategy.py:{direct} calls realised_for_trees directly. It is "
+        f"strategy.py:{direct} reads the fill history directly. It is "
         "synchronous requests; route it through asyncio.to_thread."
     )
 
@@ -62,11 +62,11 @@ async def test_the_loop_keeps_turning_during_a_history_read(monkeypatch):
 
     from bulkdn import strategy as strategy_module
 
-    def slow(http, trees, since_ms=None):
+    def slow(self, http, trees):
         real_time.sleep(0.3)  # a blocking read, as requests would be
         raise RuntimeError("not the point of this test")
 
-    monkeypatch.setattr(strategy_module, "realised_for_trees", slow)
+    monkeypatch.setattr(strategy_module.RunTotals, "update", slow)
 
     class Fake:
         _read_totals = strategy.Strategy._read_totals

@@ -474,13 +474,16 @@ def test_this_run_is_read_from_the_runs_start(monkeypatch, tmp_path, capsys):
 
     calls = []
 
-    def realised(http, trees, since_ms=None, **kw):
-        calls.append(since_ms)
-        if since_ms is None:
-            return Realised(fills=900, fees_usd=-500.0, volume_usd=2_800_000.0)
+    def lifetime(http, trees):
+        return Realised(fills=900, fees_usd=-500.0, volume_usd=2_800_000.0)
+
+    def of_run(self, http, trees, until_ms=None):
+        calls.append(self.since_ms)
         return Realised(fills=90, fees_usd=-20.0, volume_usd=110_000.0)
 
-    monkeypatch.setattr(fees_mod, "realised_for_trees", realised)
+    monkeypatch.setattr(fees_mod, "realised_for_trees", lifetime)
+    monkeypatch.setattr(fees_mod.RunTotals, "update", of_run)
+    monkeypatch.setattr("bulkdn.weekly.lifetime_fees", lambda url, users: 700.0)
     monkeypatch.setattr(fees_mod, "account_fee_tier", lambda *a, **k: None)
     monkeypatch.setattr(fees_mod, "fee_state", lambda *a, **k: {})
     monkeypatch.setattr(menu, "_trees", lambda c: [types.SimpleNamespace(accounts=["m1"], master="m1")])
@@ -492,9 +495,12 @@ def test_this_run_is_read_from_the_runs_start(monkeypatch, tmp_path, capsys):
     )
 
     menu._target_progress(config)
-    out = capsys.readouterr().out.split("CURRENT RUN")[1]
+    everything = capsys.readouterr().out
+    out = everything.split("CURRENT RUN")[1]
 
-    assert calls == [None, 1_790_000_000_000.0]
+    # The account's own total, though its older trades no longer come back.
+    assert "burned        $700.0000" in everything and "paid $500.00 of it" in everything
+    assert calls == [1_790_000_000_000.0]
     assert "$110,000.00" in out, "this run showed something else"
     assert "2,800,000" not in out, "the lifetime total was printed as this run"
 
@@ -518,16 +524,19 @@ def test_a_finished_run_is_still_shown_as_the_last_run(monkeypatch, tmp_path, ca
 
     windows = []
 
-    def realised(http, trees, since_ms=None, until_ms=None, **kw):
-        windows.append((since_ms, until_ms))
-        if since_ms is None:
-            return Realised(fills=900, fees_usd=-500.0, volume_usd=2_800_000.0)
+    def lifetime(http, trees):
+        return Realised(fills=900, fees_usd=-500.0, volume_usd=2_800_000.0)
+
+    def of_run(self, http, trees, until_ms=None):
+        windows.append((self.since_ms, until_ms))
         return Realised(
             fills=591, fees_usd=-22.08, volume_usd=128_953.72,
             cash_usd=-14.49, base_by_symbol={"BTC-USD": 0.0},
         )
 
-    monkeypatch.setattr(fees_mod, "realised_for_trees", realised)
+    monkeypatch.setattr(fees_mod, "realised_for_trees", lifetime)
+    monkeypatch.setattr(fees_mod.RunTotals, "update", of_run)
+    monkeypatch.setattr("bulkdn.weekly.lifetime_fees", lambda url, users: 700.0)
     monkeypatch.setattr(fees_mod, "account_fee_tier", lambda *a, **k: None)
     monkeypatch.setattr(fees_mod, "fee_state", lambda *a, **k: {})
     monkeypatch.setattr(menu, "_trees", lambda c: [types.SimpleNamespace(accounts=["m1"], master="m1")])
@@ -541,7 +550,7 @@ def test_a_finished_run_is_still_shown_as_the_last_run(monkeypatch, tmp_path, ca
     menu._target_progress(config)
     out = capsys.readouterr().out.split("LAST RUN")[1]
 
-    assert windows[1] == (1_790_000_000_000.0, 1_790_003_600_000.0)
+    assert windows[0] == (1_790_000_000_000.0, 1_790_003_600_000.0)
     assert "fees          $22.08" in out
     assert "spread/slip   $14.49" in out
     assert "total cost    $36.57" in out

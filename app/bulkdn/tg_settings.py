@@ -197,12 +197,23 @@ BY_ID: dict[str, Setting] = {
 _SUFFIX = {"k": 1e3, "m": 1e6}
 
 
-def _number(text: str) -> float:
-    """A number as people type it: 250k, $1,500, 0.5. Never negative."""
-    raw = text.strip().lower().replace("$", "").replace(",", "").replace(" ", "")
+# A comma that groups thousands: 1,500 and 100,000.50, but not 0,500.
+_THOUSANDS = re.compile(r"[1-9]\d{0,2}(,\d{3})+(\.\d+)?")
+
+
+def number(text: str) -> float:
+    """A number as people type it: 250k, $1,500, 0.5 and 0,5. Never negative.
+
+    A comma was always dropped, so "2,5" for a spread was saved as 25.
+    """
+    raw = re.sub(r"[$_\s]", "", text.lower())
     scale = 1.0
     if raw and raw[-1] in _SUFFIX:
         scale, raw = _SUFFIX[raw[-1]], raw[:-1]
+    if _THOUSANDS.fullmatch(raw):
+        raw = raw.replace(",", "")
+    elif raw.count(",") == 1 and "." not in raw:
+        raw = raw.replace(",", ".")
     try:
         value = float(raw) * scale
     except ValueError:
@@ -210,6 +221,14 @@ def _number(text: str) -> float:
     if not math.isfinite(value) or value < 0:
         raise ValueError("it must be zero or more")
     return value
+
+
+def amount(text: str) -> float | None:
+    """`text` as dollars, or None when it is not a number."""
+    try:
+        return number(text)
+    except ValueError:
+        return None
 
 
 def render(value: float) -> str:
@@ -222,21 +241,21 @@ def render(value: float) -> str:
 def parse(setting: Setting, text: str) -> str:
     """What to write for `text`, or ValueError saying what is wrong with it."""
     if setting.kind == "int":
-        value = _number(text)
+        value = number(text)
         if not value.is_integer():
             raise ValueError("it must be a whole number")
         return str(int(value))
     if setting.kind == "span":
         parts = [part for part in re.split(r"\s*(?:-|–|—|\.\.|to)\s*", text.strip()) if part]
         if len(parts) == 1:
-            return render(_number(parts[0]))
+            return render(number(parts[0]))
         if len(parts) == 2:
-            low, high = _number(parts[0]), _number(parts[1])
+            low, high = number(parts[0]), number(parts[1])
             if low > high:
                 low, high = high, low
             return render(low) if low == high else f"{render(low)}-{render(high)}"
         raise ValueError("send one number, or a range like 100-200")
-    return render(_number(text))
+    return render(number(text))
 
 
 def shown(value: Any) -> str:

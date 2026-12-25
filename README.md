@@ -341,6 +341,8 @@ order and closes every account.
 $50 on ETH-USD and SOL-USD. A hedge smaller than the floor cannot be sent at
 all, so a group can carry up to that much one-sided exposure that no hedge will
 remove. That is set by the exchange, not something the bot can tune away.
+A position is opened at least a fifth above the minimum where the margin allows,
+so that a fall in the price does not leave it too small to close.
 
 ---
 
@@ -414,8 +416,8 @@ The exchange returns only each account's latest few thousand trades, and says
 nothing when it stops. An account that trades a lot loses its older trades within
 days. The report notices this from the account's lifetime fees, and then counts
 the week from the account's closed positions, which are far fewer and go back
-further. Only when they add up to the lifetime fees, though: a very busy account
-loses those as well. So while the Telegram control is running, on or off a run, the bot saves each
+further. They are used for as far back as none is missing, so a very busy account
+can lose an older week there as well. So while the Telegram control is running, on or off a run, the bot saves each
 account's lifetime totals (fees, realized and open result, funding), which the
 exchange does keep, as they were at each week's end, in `week_totals.json` beside
 the state file. A week whose trades are gone is then the difference between two of

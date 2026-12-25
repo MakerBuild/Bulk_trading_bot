@@ -207,3 +207,36 @@ def test_the_halt_line_is_marked_as_an_alert(caplog):
 
     halts = [r for r in caplog.records if r.getMessage().startswith("HALT:")]
     assert halts and all(getattr(r, "alert", False) for r in halts)
+
+
+@pytest.mark.parametrize("stopped_first", [None, "a stop"])
+async def test_a_halt_is_handled_before_anything_else(stopped_first):
+    """Positions are open until it is, and an exchange in trouble answers slowly."""
+    obj = bare()
+    obj.config = types.SimpleNamespace(active_legs=[])
+    obj.sessions = {}
+    obj._stop_requested = stopped_first
+    obj._halt_reason = "net exposure"
+    obj.install_handlers = lambda: None
+    obj._hedge_worker = obj._supervise = obj._refresh_status = forever
+    steps = []
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def stopped(reason):
+        steps.append("emergency stop")
+
+    async def report():
+        steps.append("cost")
+
+    obj._recover = obj.capture_target_baseline = obj._until_legs_finish = nothing
+    obj._dispatch_groups = nothing
+    async def wound_down():
+        steps.append("wind down")
+
+    obj._wind_down = wound_down
+    obj._emergency_stop, obj._final_cost_report = stopped, report
+    with pytest.raises(strategy_mod.Halted):
+        await obj.run()
+    assert steps == ["emergency stop", "cost"]

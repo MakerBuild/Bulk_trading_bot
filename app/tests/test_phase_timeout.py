@@ -229,7 +229,7 @@ def build_group(phase, *, held, target=0.04, refuses=0):
     s._groups = {}
     s.book.set_authoritative("maker", SYMBOL, held)
     roles = type("R", (), {"maker": "maker", "symbol": SYMBOL, "key": SYMBOL,
-                           "_book": s.book})()
+                           "maker_is_buy": True, "_book": s.book})()
     s._roles_for_key = lambda key: roles
     s._being_swept = lambda roles: False
 

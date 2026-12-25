@@ -196,10 +196,10 @@ async def test_fills_the_stop_could_not_hedge_are_an_alert(caplog):
 
     obj = bare_strategy()
 
-    async def boom(max_age_s=0.0, sessions=None):
+    def boom():
         raise RuntimeError("HTTP 429")
 
-    obj._sync_positions = boom
+    obj._live_roles = boom
     await obj._last_hedge_pass()
     assert any("could not hedge fills" in line for line in _alerts(caplog))
 

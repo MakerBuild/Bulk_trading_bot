@@ -98,7 +98,10 @@ SuccessExitStatus=130
 WantedBy=multi-user.target
 UNIT
             systemctl daemon-reload
-            systemctl enable --now "$UNIT_NAME"
+            systemctl enable "$UNIT_NAME"
+            # restart, not start: installed again over a running service, it
+            # went on with the old password and mode.
+            systemctl restart "$UNIT_NAME"
             echo
             say "Installed and started (${live:-dry run}). It starts again by itself after a reboot." \
                 "Check it:  ./service.sh status     Follow it:  ./service.sh logs"

@@ -183,18 +183,22 @@ def test_the_registry_is_emptied_with_the_release(tmp_path):
     assert obj._group_ids == {}
 
 
-def test_the_legs_state_survives_the_release(tmp_path):
+@pytest.mark.parametrize("phase, kept", [(Phase.HOLD, True), (Phase.COMPLETE, False)])
+def test_a_legs_state_is_kept_while_it_holds_and_dropped_when_done(tmp_path, phase, kept):
     """A group that halted mid-cycle has positions, and the state file is
-    what a restart reads to find them."""
+    what a restart reads to find them. A finished one holds nothing, and
+    thousands of them held up the event loop."""
     async def fine():
         return None
 
     obj, group_id, group, _before = release_case(tmp_path, fine)
     key = obj.group_key(group_id, group.symbol)
     obj.state.leg(key, group.symbol).target_size = 0.3
+    obj.state.legs[key].phase = phase
     asyncio.run(obj._run_group(group_id, group, 1.0))
 
-    assert obj.state.legs[key].target_size == 0.3
+    assert (key in obj.state.legs) is kept
+    assert obj.state.last_group_id == group_id, "its id could be given out again"
 
 
 # -- and one group never reaches into another -------------------------------

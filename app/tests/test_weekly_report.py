@@ -12,6 +12,7 @@ import json
 import types
 
 import pytest
+import requests
 
 from bulkdn import telegram_control as tc
 from bulkdn import weekly
@@ -552,8 +553,47 @@ def test_closed_positions_stand_in_for_missing_trades(older, tmp_path):
     assert before.balance_end == pytest.approx(496.6)
 
 
-def test_closed_positions_that_do_not_add_up_are_not_used():
+def test_closed_positions_that_do_not_reach_the_weeks_start_are_not_used():
     assert cut_report(OLD, closed=CLOSED[:-1]).missing == [NEW]
+
+
+# A busy account: some of its closed positions are gone too, but only from
+# before the week. $1 of fees short of the lifetime total.
+BUSY = [*CLOSED[1:-1], closed(START - DAY, 3.0, 0.4)]
+
+
+def held(when, size):
+    return {"symbol": "NVDA-USD", "size": size, "markPrice": 100.0, "payment": 0.0, "timestamp": ns(when)}
+
+
+def test_a_busy_accounts_week_is_counted_from_the_closed_positions_it_has():
+    r = cut_report(OLD, closed=BUSY)
+    assert (r.fees, r.price) == pytest.approx((6.0, 0.5)) and r.volume == pytest.approx(6_000.0)
+    assert not r.missing and not r.volume_estimated
+    # The week before it reaches past the oldest of them.
+    assert cut_report(OLD, closed=BUSY, week=8).missing == [NEW]
+
+
+def test_a_position_that_turned_round_with_no_close_between_is_a_hole():
+    turned = [held(START + 2 * DAY, -5.0), held(START + 2 * DAY - dt.timedelta(hours=1), 5.0)]
+    assert cut_report(OLD, closed=BUSY, funding=turned).missing == [NEW]
+    # Closed in between, it is none.
+    around = [held(START + 2 * DAY, -5.0), held(START + dt.timedelta(hours=1), 5.0)]
+    assert not cut_report(OLD, closed=BUSY, funding=around).missing
+
+
+def test_a_read_that_fails_for_a_moment_is_tried_again(monkeypatch):
+    answers = [requests.ConnectionError("reset"), requests.ConnectionError("reset"), {"data": []}]
+
+    def send(url, json, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return types.SimpleNamespace(raise_for_status=lambda: None, json=lambda: answer)
+
+    monkeypatch.setattr(weekly.requests, "post", send)
+    monkeypatch.setattr("bulkdn.retry._backoff", lambda *a: 0.0)
+    assert weekly._default_post("https://api")({"type": "fills"}) == {"data": []}
 
 
 def ask(week, path, opened=START - 30 * DAY):
@@ -596,6 +636,15 @@ def test_the_weeks_volume_is_saved_with_its_totals(tmp_path):
     # $2,000 of it read, for $2 of its $5.50 of fees; the rest at the rate of
     # every trade read, $2,100 for $2.50. The $100 after the week is not its own.
     assert weekly.load_totals(str(path))[9][NEW]["volume"] == pytest.approx(2_000 + 3.5 * 840)
+
+
+def test_an_account_with_every_trade_still_there_is_saved_too(tmp_path):
+    path = tmp_path / "week_totals.json"
+    paid = [fill(NEW, True, 40.0, 100.0, -4.0, START + DAY, 5), fill(NEW, False, 40.0, 100.0, -4.0, START + DAY, 4)]
+    weekly.keep_totals("https://api", [[NEW]], 9, str(path), get_json=get_json,
+                       post=lifetime_post(START - 30 * DAY, older=paid))
+    saved = weekly.load_totals(str(path))[9][NEW]
+    assert saved["fees"] == pytest.approx(10.0) and saved["volume"] == pytest.approx(10_000.0)
 
 
 def test_the_totals_are_saved_as_they_were_at_the_weeks_end(tmp_path):

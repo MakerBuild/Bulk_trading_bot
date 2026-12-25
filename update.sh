@@ -66,7 +66,18 @@ main() {
         export ALL_PROXY="$bot_proxy"
     fi
 
+    # A first update that never reached GitHub leaves a .git with no commit in
+    # it. That is still an unzipped copy, and is started over as one.
+    local cloned=""
     if [ -d .git ]; then
+        cloned=1
+        if git rev-parse --git-dir >/dev/null 2>&1 \
+            && ! git rev-parse --quiet --verify HEAD >/dev/null 2>&1; then
+            cloned=""
+        fi
+    fi
+
+    if [ -n "$cloned" ]; then
         echo
         say "Fetching..."
         local fetched=""

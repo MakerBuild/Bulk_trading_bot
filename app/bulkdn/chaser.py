@@ -189,10 +189,16 @@ class Chaser:
         Both are read from the position book rather than from a running total,
         which is what makes this correct after a restart.
         """
-        position = abs(self.book.effective(roles.maker, roles.symbol))
+        # Towards this leg's own side. By size alone, something left on the
+        # other side by an earlier cycle read as already opened, and on the way
+        # out as something to close with an order that could only be refused.
+        side = 1.0 if roles.maker_is_buy else -1.0
+        held = side * self.book.effective(roles.maker, roles.symbol)
         if roles.reduce_only:
-            return position
-        return max(0.0, leg.target_size - position)
+            return max(0.0, -held)
+        if leg.target_size <= 0:
+            return 0.0  # nothing to open, whatever is on the other side
+        return max(0.0, leg.target_size - held)
 
     # -- main step ---------------------------------------------------------
 
