@@ -29,6 +29,10 @@ For an account with too many of those as well, the bot saves its lifetime
 totals (`_lifetime`) at each week's end (`keep_totals`): the difference between
 two of those is a week, with or without its trades. A week with none of these is
 reported as not known, never as a figure.
+
+What a position held with no hedge on any of the accounts made or lost is a bet
+on the price, not a cost of trading, so it is told apart from the spread and
+left out of what was spent (`_unhedged_in`).
 """
 
 from __future__ import annotations
@@ -39,6 +43,7 @@ import logging
 import os
 import threading
 import time
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -76,6 +81,13 @@ OPENING_FEE = 0.001
 TRIES = 6
 RETRY_WAIT_S = 1.0
 COSTS = ("fees", "price", "funding")
+# Saved with a week's totals, each for that week alone.
+OF_THE_WEEK = ("volume", "unhedged")
+# A position is unhedged when, for longer than this and for most of its life,
+# the other accounts held less than HEDGED_SHARE of it the other way. A bot's
+# own hedge follows within seconds, and what those seconds cost is slippage.
+UNHEDGED_S = 60.0
+HEDGED_SHARE = 0.5
 
 Post = Callable[[dict], Any]
 GetJson = Callable[[str], Any]
@@ -106,6 +118,9 @@ class WeekReport:
     fees: float = 0.0
     price: float = 0.0
     funding: float = 0.0
+    # What positions with no hedge made on price, a profit as a positive number.
+    # In the balance, but neither in `price` nor in `spent`.
+    unhedged: float = 0.0
     volume: float = 0.0
     # Part of the volume worked out from fees, the trades being cut short.
     volume_estimated: bool = False
@@ -125,7 +140,7 @@ class WeekReport:
     def spent(self) -> float:
         if self.missing:
             return self.fees + self.funding
-        return self.balance_start + self.external_net - self.balance_end
+        return self.balance_start + self.external_net + self.unhedged - self.balance_end
 
     @property
     def total_points(self) -> float:
@@ -267,6 +282,20 @@ def _price(get_json: GetJson, base_url: str, symbol: str) -> float:
 
 
 @dataclass
+class Position:
+    """One position of one account, from opening to close. Still open: no end."""
+
+    symbol: str
+    opened: float
+    closed: float
+    # The largest it was, signed.
+    size: float
+    # Made on price, fees excluded; at today's price if it is still open.
+    result: float
+    hedged: bool = True
+
+
+@dataclass
 class History:
     """Every account's history from one moment on, read once.
 
@@ -296,7 +325,11 @@ class History:
     opened: dict[str, float | None] = field(default_factory=dict)
     # week -> account -> its lifetime totals when that week ended, and, as
     # "volume", what it traded in that week alone (the exchange keeps no total).
+    # "unhedged" is likewise that week's alone.
     saved: dict[int, dict[str, dict[str, float]]] = field(default_factory=dict)
+    # Every account's positions, and the moment from which all are here.
+    positions: dict[str, list[Position]] = field(default_factory=dict)
+    positions_from: dict[str, float] = field(default_factory=dict)
 
     @property
     def everyone(self) -> set[str]:
@@ -316,7 +349,7 @@ def read_history(
 ) -> History:
     """Every account's trades, funding and transfers from `since`, prices, AURA."""
     post = post or _default_post(base_url)
-    history = History(since=since, trees=[list(tree) for tree in trees], saved=saved or {})
+    history = History(since=since, read_at=time.time(), trees=[list(tree) for tree in trees], saved=saved or {})
     symbols: set[str] = set()
     for tree in trees:
         kin = set(tree)
@@ -335,6 +368,11 @@ def read_history(
                 closed, _full, _more = _read_rows(post, "positions", user, 0.0, max_pages)
                 history.closed[user] = closed
                 history.closed_from[user] = _closed_from(account, closed, funding)
+            else:
+                closed = _closed_or_none(post, user, max_pages)
+            if closed is not None:
+                history.positions[user] = _positions(account, closed, fills)
+                history.positions_from[user] = _closed_from(account, closed, funding)
             if not (full_funding and full_activity):
                 history.caveats.append(
                     f"{user[:6]}: history longer than this report reads -- figures are a lower bound"
@@ -345,6 +383,7 @@ def read_history(
                     symbols.add(symbol)
             history.per_account.append((user, kin, account, fills, funding, activity))
 
+    _mark_unhedged(history.positions, history.read_at)
     history.prices = {symbol: _price(get_json, base_url, symbol) for symbol in sorted(symbols)}
     for tree in trees:
         master = tree[0]
@@ -442,6 +481,71 @@ def _closed_from(account: dict, rows: list[dict], funding: list[dict]) -> float:
     return min((t for t in map(_closed_at, rows) if t > latest), default=float("inf"))
 
 
+def _closed_or_none(post: Post, user: str, max_pages: int) -> list[dict] | None:
+    """Closed positions wanted only to tell a hedge from a bet: not worth the report."""
+    try:
+        return _read_rows(post, "positions", user, 0.0, max_pages)[0]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("weekly report: no closed positions of %s: %s", user[:6], describe(exc))
+        return None
+
+
+def _positions(account: dict, closed: list[dict], fills: list[dict]) -> list[Position]:
+    """Every position of the account: the closed ones, and those open now."""
+    found = [
+        Position(row.get("symbol") or "", epoch_seconds(float(row.get("openTime") or 0.0)),
+                 _closed_at(row), float(row.get("maxQuantity") or 0.0),
+                 float(row.get("realizedPnl") or 0.0))
+        for row in closed
+    ]
+    for row in account.get("positions") or []:
+        symbol = row.get("symbol") or row.get("sym") or ""
+        size = _held(account, symbol)
+        if not size:
+            continue
+        # The exchange does not say when it was opened: by the first trade after
+        # the one before it was closed.
+        before = max((p.closed for p in found if p.symbol == symbol), default=0.0)
+        opened = min((when for when in (_when(fill) for fill in fills
+                                        if (fill.get("symbol") or fill.get("sym")) == symbol)
+                      if when is not None and when > before), default=before)
+        found.append(Position(symbol, opened, float("inf"), size,
+                              float(row.get("unrealizedPnl") or 0.0) + float(row.get("realizedPnl") or 0.0)))
+    return found
+
+
+def _mark_unhedged(positions: dict[str, list[Position]], read_at: float) -> None:
+    """Set `hedged` on every position, from what all the accounts held meanwhile.
+
+    Up to `read_at`, when the first of them was read: they are read one after
+    another, and a pair opened or closed in between shows only one of its sides.
+    """
+    # (symbol, long) -> how much of it was held in all, from each moment on.
+    changes: dict[tuple[str, bool], list[tuple[float, float]]] = {}
+    for position in (p for held in positions.values() for p in held):
+        side = changes.setdefault((position.symbol, position.size > 0), [])
+        side += [(position.opened, abs(position.size)), (position.closed, -abs(position.size))]
+    totals: dict[tuple[str, bool], tuple[list[float], list[float]]] = {}
+    for key, side in changes.items():
+        side.sort()
+        held, times, sizes = 0.0, [], []
+        for when, change in side:
+            held += change
+            times.append(when)
+            sizes.append(held)
+        totals[key] = times, sizes
+    for position in (p for held in positions.values() for p in held):
+        start, end = position.opened, min(position.closed, read_at)
+        times, sizes = totals.get((position.symbol, position.size < 0), ([], []))
+        at, bare = bisect_right(times, start), 0.0
+        while start < end:
+            until = min(times[at], end) if at < len(times) else end
+            if (sizes[at - 1] if at else 0.0) < HEDGED_SHARE * abs(position.size):
+                bare += until - start
+            start, at = until, at + 1
+        position.hedged = bare <= max(UNHEDGED_S, (end - position.opened) / 2)
+
+
 def _held_usd(account: dict) -> float:
     return sum(abs(float(p.get("notional") or 0.0)) for p in account.get("positions") or [])
 
@@ -512,6 +616,9 @@ def _span(history: History, first: int, last: int) -> WeekReport:
         report.funding += -sum(float(r.get("payment") or 0.0) for r in _between(funding, t0, t1))
         price = price + Realised.from_fills(inside, kin, user=user)
     report.price += -price.price_result_usd(prices)
+    if not report.missing:
+        report.unhedged = sum(sum(_unhedged_in(history, week).values()) for week in range(first, last + 1))
+        report.price += report.unhedged
 
     report.balance_start, report.start_known, held_start = _balance_at(history, first - 1)
     report.balance_end, report.end_known, held_end = _balance_at(history, last)
@@ -523,6 +630,53 @@ def _span(history: History, first: int, last: int) -> WeekReport:
     if report.missing:
         report.caveats.append(_missing_note(history, report.missing))
     return report
+
+
+def _unhedged_in(history: History, week: int) -> dict[str, float]:
+    """What each account's unhedged positions made on price in `week`. Empty
+    when it cannot be told: one account's positions missing would make the
+    others' look unhedged."""
+    everyone = history.everyone
+    if all(history.positions_from.get(user, float("inf")) <= _ended(week - 1) for user in everyone):
+        return {
+            user: _unhedged_until(history, user, account, fills, week)
+            - _unhedged_until(history, user, account, fills, week - 1)
+            for user, _kin, account, fills, *_ in history.per_account
+        }
+    saved = history.saved.get(week, {})
+    if all("unhedged" in saved.get(user, {}) for user in everyone):
+        return {user: saved[user]["unhedged"] for user in everyone}
+    return {}
+
+
+def _unhedged_until(history: History, user: str, account: dict, fills: list[dict], week: int) -> float:
+    """What the account's unhedged positions had made when `week` ended, from
+    some moment before. One open at that moment counts as `_totals_at` counts
+    it: at today's price where the trades since were read, else not until closed.
+    """
+    moment = _ended(week)
+    positions = history.positions[user]
+    bets = [p for p in positions if not p.hedged]
+    if not _reads_back_to(history, user, moment):
+        return sum(p.result for p in bets if p.closed <= moment)
+    made = sum(p.result for p in bets)
+    for symbol in {p.symbol for p in bets if p.closed > moment}:
+        since = [p for p in positions if p.symbol == symbol and p.closed > moment]
+        whole = [p for p in since if p.opened >= moment and p.closed != float("inf")]
+        # The one open at that moment, and the one open now: of these the
+        # exchange does not say what they made since. The trades do, together.
+        rest = [p for p in since if p not in whole]
+        made -= sum(p.result for p in whole if not p.hedged)
+        if all(p.hedged for p in rest):
+            continue
+        trades = [row for row in _after(fills, moment) if (row.get("symbol") or row.get("sym")) == symbol]
+        left = _own_fees(trades, user).price_result_usd(history.prices) - sum(p.result for p in whole)
+        if any(p.hedged for p in rest):  # one of each: the one open now is known
+            current = sum(p.result for p in rest if p.closed == float("inf"))
+            open_is_hedged = any(p.hedged for p in rest if p.closed == float("inf"))
+            left = left - current if open_is_hedged else current
+        made -= left
+    return made
 
 
 def _ended(week: int) -> float:
@@ -687,7 +841,7 @@ def load_totals(path: str | None) -> dict[int, dict[str, dict[str, float]]]:
         with open(path, encoding="utf-8") as handle:
             return {
                 int(week): {
-                    user: {name: float(row[name]) for name in (*COSTS, "volume")
+                    user: {name: float(row[name]) for name in (*COSTS, *OF_THE_WEEK)
                            if name in COSTS or name in row}
                     for user, row in rows.items()
                 }
@@ -710,7 +864,7 @@ def keep_totals(
     get_json: GetJson = _default_get,
 ) -> None:
     """Save every account's lifetime totals as they were when `week` ended, and
-    the volume it traded in that week.
+    what it traded and what its unhedged positions made in that week.
 
     Worth doing soon after: it needs every trade since then to still be
     returned. An account for which that is no longer so is left out.
@@ -722,6 +876,8 @@ def keep_totals(
     history = read_history(base_url, wanted, _ended(week - 1), post=post, get_json=get_json,
                            saved=load_totals(path))
     found = {}
+    # Only with every account read can a hedge be told from its absence.
+    unhedged = _unhedged_in(history, week) if len(wanted) == len(trees) else {}
     for user, _kin, account, fills, funding, _activity in history.per_account:
         totals = _totals_at(history, user, account, fills, funding, week)
         if totals is None:
@@ -731,6 +887,8 @@ def keep_totals(
         if before is not None:
             totals["volume"] = _volume(history, user, account, fills, funding, week, week,
                                        totals["fees"] - before["fees"])
+        if user in unhedged:
+            totals["unhedged"] = unhedged[user]
     with _saving:
         saved = load_totals(path)
         # What was saved first stands: it was read closest to the week's end.
@@ -822,6 +980,7 @@ def render_summary(summary: Summary, now: dt.datetime | None = None) -> list[str
         f"{len(active)} with trading or AURA",
         f"Spent     {at_least}${spent:,.2f}",
         _costs(whole),
+        *_bets(whole),
     ]
     if volume:
         bps = spent / volume * 1e4
@@ -910,6 +1069,14 @@ def _costs(report: WeekReport) -> str:
     return f"  fees ${_money(report.fees)} + spread/slippage {price} + funding ${_money(report.funding)}"
 
 
+def _bets(report: WeekReport) -> list[str]:
+    if abs(report.unhedged) < CENT:
+        return []
+    sign = "+" if report.unhedged > 0 else "-"
+    return [f"Unhedged  {sign}${_money(abs(report.unhedged))}  "
+            "(price result of positions with no hedge on these accounts, not in Spent)"]
+
+
 def render(
     report: WeekReport, names: dict[str, str] | None = None, now: dt.datetime | None = None
 ) -> list[str]:
@@ -932,6 +1099,7 @@ def render(
         at_least = "at least " if report.missing else ""
         lines.append(f"Spent     {at_least}${report.spent:,.2f}")
         lines.append(_costs(report))
+        lines += _bets(report)
         if report.volume:
             bps = report.spent / report.volume * 1e4
             about = at_least or ("~" if report.volume_estimated else "")

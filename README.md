@@ -398,6 +398,10 @@ came in from other wallets, what was spent (fees, spread/slippage and funding),
 volume and its cost in bps, and the week's AURA for each master. The exchange keeps
 no balance history, so the balances are worked back from today's: the bot takes
 every trade, fee, funding payment and transfer since then and subtracts them.
+What a position held with no hedge on any of these accounts made or lost on price
+is a bet, not a cost: it is on a line of its own, `Unhedged`, and not in Spent, the
+bps or the cost per AURA. A hedge held on an account the bot does not know cannot
+be seen, so its other half counts as unhedged.
 The button opens the last finished week, with buttons for the last eight weeks
 by their dates (`◀️ Earlier` goes further back, `/week 5` opens week 5).
 Another week can be asked for while one is still being put together.
