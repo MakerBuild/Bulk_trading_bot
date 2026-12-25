@@ -32,7 +32,7 @@ from collections.abc import Callable
 
 from bulk_api.common import Side, TimeInForce, Topic
 
-from .accounts import AccountSession, SharedReconnect
+from .accounts import AccountSession, OrderRejected, SharedReconnect
 from .chaser import ChaseParams, Chaser
 from .taking import TakerExecutor
 from . import autospread
@@ -197,6 +197,9 @@ CUT_SHORT_GRACE_S = 300.0
 # can take the position to flat but not past it; this only stops one close per
 # chase tick while the first is still on its way back.
 CUT_SHORT_RETRY_S = 5.0
+# Market closes of what a maker holds beyond its hedgers before that is left to
+# the ordinary exit. See `Hedger.maker_must_close`.
+SURPLUS_TRIES = 3
 # An OPEN this far to its target counts as about to turn round when the next
 # group's side is chosen. See `_resting_side`.
 TURNING_FRACTION = 0.5
@@ -641,6 +644,13 @@ class Strategy:
                 return
 
             self.book.apply_fill(session.pubkey, symbol, is_buy, size)
+            if self._stream_lagging(session):
+                # Counted, but only for the two seconds an overlay lives: the
+                # position update that would make it permanent is ignored on
+                # a lagging socket. A live hedge filled, its fill lapsed
+                # before the next read, and the reconciler sent it again. So
+                # the leg waits for a read begun after this fill.
+                self._mark_unread(session)
 
             # By the account that filled, not by the market. Roles looked up
             # by symbol are the CONFIGURED pair's, and a group's accounts are
@@ -2496,6 +2506,8 @@ class Strategy:
         budget = phase_budget_s(leg.phase, self.config.max_phase_minutes)
         cut_at: float | None = None
         closed_at = NEVER
+        surplus_at = NEVER
+        surplus_tries = 0
         said_at = started
 
         while not self._stop.is_set():
@@ -2536,6 +2548,26 @@ class Strategy:
                 if await self._paused_for_its_sockets(key, roles, leg):
                     await asyncio.sleep(self._tick_s(leg))
                     continue
+                if leg.phase == Phase.EXIT and not self._waiting_on_a_read(roles):
+                    surplus = self.hedger.maker_surplus(
+                        roles, self.feed.reference_price(symbol)
+                    )
+                    if not surplus:
+                        surplus_tries = 0
+                    elif time.monotonic() - surplus_at < CUT_SHORT_RETRY_S:
+                        # Its fill is on its way. A slice sized now would be
+                        # sized off a position about to change.
+                        await asyncio.sleep(self._tick_s(leg))
+                        continue
+                    elif surplus_tries < SURPLUS_TRIES:
+                        # Directional by this much until it goes, so at market
+                        # now, not when the spread allows.
+                        surplus_tries += 1
+                        if await self._close_maker_surplus(roles, surplus):
+                            surplus_at = time.monotonic()
+                            continue
+                    # Out of tries, or refused: the ordinary exit closes the
+                    # same surplus on its way.
                 try:
                     await self.chaser.step(roles, leg)
                 except Exception as exc:  # noqa: BLE001 - retried next tick
@@ -2644,6 +2676,33 @@ class Strategy:
             return False
         log.info("%s: sent a market close of %g on %s",
                  roles.key, size, self.sessions[roles.maker].name)
+        return True
+
+    async def _close_maker_surplus(self, roles: LegRoles, size: float) -> bool:
+        """Close at market what the maker holds beyond its hedgers. See
+        `Hedger.maker_must_close`. True when the order went out.
+
+        Its fill is the maker's, so it needs no hedge: the leg is even after it.
+        """
+        maker = self.sessions[roles.maker]
+        held = self.book.effective(roles.maker, roles.symbol)
+        swept_is_buy = held > 0
+        log.warning(
+            "%s: the hedge side has closed %g more than %s -- closing that much "
+            "on %s at market", roles.key, size, maker.name, maker.name,
+        )
+        await self._clear_own_orders(roles.symbol, swept_is_buy)
+        try:
+            async with self._sweep(roles.symbol, swept_is_buy):
+                await maker.close_market(roles.symbol, held < 0, size)
+        except OrderRejected as exc:
+            log.error("%s: the market close was refused: %s", roles.key, describe(exc))
+            return False
+        except Exception as exc:  # noqa: BLE001 - settled by the read below
+            # No answer: it may have filled, and nothing more may go out on a
+            # guess.
+            log.error("%s: the market close got no answer: %s", roles.key, describe(exc))
+            self._mark_unread(maker, "a market close got no answer")
         return True
 
     def _taking_price(self, symbol: str, *, buying: bool) -> float | None:

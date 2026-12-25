@@ -457,11 +457,47 @@ class Hedger:
             return [(hedgers[0], size)]
         return pieces
 
+    def maker_must_close(self, roles: LegRoles) -> bool:
+        """Whether a closing leg's imbalance is one only its maker can trade away.
+
+        A closing hedge is reduce-only, so it can only shrink what a hedger
+        holds: buy back a short, sell a long. When the hedgers have closed
+        MORE than the maker, the rule asks for the opposite -- a sale from an
+        account that is short -- and the exchange takes that order and fills
+        none of it. A live exit sent one every two seconds for 22 minutes, and
+        the leg waited on it all that time, because it trades only once
+        neutral. The maker is the side still holding too much, so its own
+        close is what evens the two out.
+        """
+        if not roles.reduce_only:
+            return False
+        net = self.effective_net(roles)
+        if abs(net) < self.tolerance(roles.symbol):
+            return False
+        held = [self.book.effective(pubkey, roles.symbol) for pubkey in roles.hedgers]
+        return not any(size > 0 if net > 0 else size < 0 for size in held)
+
+    def maker_surplus(self, roles: LegRoles, mark_price: float | None = None) -> float:
+        """What the maker of a closing leg should close at once to even it out.
+
+        0 when there is nothing of the kind, or it is too small an order.
+        """
+        if not self.maker_must_close(roles):
+            return 0.0
+        net = self.effective_net(roles)
+        held = self.book.effective(roles.maker, roles.symbol)
+        if (held > 0) != (net > 0):
+            return 0.0
+        return tradeable_size(
+            self.specs[roles.symbol], min(abs(net), abs(held)), mark_price
+        )
+
     def actionable_hedge(self, roles: LegRoles, mark_price: float | None = None) -> float:
         """Hedge size that could actually be submitted right now.
 
         Returns 0 when the imbalance exists but cannot be traded -- below one
-        lot, or below the market's minimum notional. Distinguishing "neutral"
+        lot, below the market's minimum notional, or one no hedger can reduce
+        (`maker_must_close`). Distinguishing "neutral"
         from "imbalanced but untradeable" matters: treating the latter as
         outstanding work makes the strategy wait forever for a hedge that can
         never be placed.
@@ -470,16 +506,20 @@ class Hedger:
         spec = self.specs[symbol]
         net = self.effective_net(roles)
 
-        if abs(net) < self.tolerance(symbol):
+        if abs(net) < self.tolerance(symbol) or self.maker_must_close(roles):
             return 0.0
         # With no price the hedge still goes, on the lot alone: see
         # `tradeable_size`.
         return tradeable_size(spec, abs(net), mark_price)
 
     def untradeable_residual(self, roles: LegRoles, mark_price: float | None = None) -> float:
-        """Signed imbalance that exists but cannot be hedged. 0 when neutral."""
+        """Signed imbalance too small to hedge. 0 when neutral.
+
+        Not one that waits on the maker's close: that is tradeable, only not
+        by a hedger.
+        """
         net = self.effective_net(roles)
-        if abs(net) < self.tolerance(roles.symbol):
+        if abs(net) < self.tolerance(roles.symbol) or self.maker_must_close(roles):
             return 0.0
         if self.actionable_hedge(roles, mark_price) > 0:
             return 0.0
@@ -531,6 +571,10 @@ class Hedger:
 
             # net > 0 means the pair is net long, so the taker sells.
             is_buy = net < 0
+            if self.maker_must_close(roles):
+                return HedgeResult(
+                    symbol, net, 0.0, is_buy, "only the maker's close can reduce it"
+                )
             price = mark_price or 0.0
             size = tradeable_size(spec, abs(net), price)
             if not size:
